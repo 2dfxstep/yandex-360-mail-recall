@@ -51,7 +51,6 @@ TAIL_STALE = 2       # партий подряд без писем нужног�
 TAIL_MAX = 200000    # максимум просмотренных писем за один скан
 TAIL_BIG_BOX = 50000 # ящики с UIDNEXT больше — «большие»: пустой SEARCH не доверяем
 ENV_SKIP = "Y360_RECALL_SKIP_EMAILS"
-ORG_DEFAULT = ""  # ID организации не хранится в коде — задавайте --org или Y360_ORG в .env
 AUDIT_API = "https://api360.yandex.net/security/v1/org/{org}/audit_log/mail"
 DIR_API_OLD = "https://api360.yandex.net/directory/v1/org/{org}/users?perPage=1000&page={page}"
 DIR_API_NEW = "https://cloud-api.yandex.net/v1/directory/organizations/{org}/users?limit=1000&offset={offset}"
@@ -925,14 +924,13 @@ def main():
     ap.add_argument("--end", help='время поиска До, МСК: "2026-12-18 15:24"')
     ap.add_argument("--subject", help="тема или её часть")
     ap.add_argument("--yes", action="store_true", help="удалять без подтверждения")
-    ap.add_argument("--org", default=ORG_DEFAULT, help="ID организации Яндекс 360 (или Y360_ORG в .env)")
     args = ap.parse_args()
 
     env = load_env()
     audit_token = env.get("Y360_AUDIT_TOKEN", "")
-    org = args.org or env.get("Y360_ORG") or ORG_DEFAULT
+    org = env.get("Y360_ORG") or ""
     if not org:
-        print("Не указан ID организации Яндекс 360. Задайте его через --org <id> или Y360_ORG в .env.")
+        print("Не указан ID организации Яндекс 360 — задайте Y360_ORG в .env (файл рядом со скриптом).")
         return 2
     app_id, app_secret = env.get("YANDEX_SERVICE_APP_ID", ""), env.get("YANDEX_SERVICE_APP_SECRET", "")
     skip_emails = {a.strip().lower() for a in (env.get(ENV_SKIP) or "").split(",") if a.strip()}

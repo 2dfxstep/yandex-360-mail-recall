@@ -1,0 +1,17 @@
+# секреты и конфигурация окружения
+.env
+.env.*
+!.env.example
+
+# локальные артефакты запуска
+process_log.txt
+*.log
+
+# кэш токенов
+token_cache.json
+
+# системные файлы
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

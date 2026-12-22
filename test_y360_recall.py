@@ -1,1034 +1,802 @@
-#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+"""Mock-тесты y360_recall.py v2.5 — 22 сценария ТЗ.
+
+ВАЖНО: успешное прохождение mock-тестов НЕ доказывает работоспособность на
+реальном сервере Яндекса (форматы ответов, задержки аудита, реальное поведение
+SEARCH проверяются только живой диагностикой testimap.py и --probe-filters).
 """
-Автотесты y360_recall.py v2.4.1 (без сети: имитация API и IMAP).
-Имитаторы соответствуют реальным контрактам API и imaplib:
- - Directory/Audit: UID строкой или int — нормализация norm_uid;
- - imaplib.select() -> ('OK', [b'35']) — EXISTS в результате;
- - UIDVALIDITY — отдельный untagged-ответ через conn.response('UIDVALIDITY');
- - FETCH возвращает bytes/tuple и литералы в теле.
-Запуск: python test_y360_recall.py
-"""
-import email as email_mod
+import email
 import imaplib
-import sys
+import io
+import json
+import re
+import time
 import unittest
+import urllib.error
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest import mock
 
-import y360_recall as yr
+import y360_recall as Y
 
-UTC = timezone.utc
-MSK = timezone(timedelta(hours=3))
+MSK = Y.MSK
+MSGID = "inc-1234@mail.ru"
+ORG = "7826952"
+TOK = "audit-token"
+ENV = {"YANDEX_SERVICE_APP_ID": "app", "YANDEX_SERVICE_APP_SECRET": "sec"}
+Y.API_MIN_INTERVAL = 0.0          # тесты не ждут межзапросной паузы
+Y.API_CALLS[0] = 0
 
 
-def iso(s):
-    return yr.parse_iso(s)
+class L:
+    """Письмо в fake-ящике."""
+
+    def __init__(self, uid, msgid=MSGID, subject="Тестовое письмо",
+                 frm="spam@example.com", idate="01-Dec-2026 12:30:00 +0300",
+                 flags=r"\Seen", date_hdr="Tue, 01 Dec 2026 12:00:00 +0300"):
+        self.uid, self.msgid, self.subject = uid, msgid, subject
+        self.frm, self.idate, self.flags = frm, idate, flags
+        self.date_hdr = date_hdr
 
 
-def fake_event(et, date, login, uid, mid=None, msgid=None, folder=None, ftype=None, dest=None):
-    e = {"eventType": et, "date": date, "userLogin": login, "userUid": uid,
-         "uniqId": "%s-%s-%s" % (et, login, date)}
-    if mid:
-        e["mid"] = mid
-    if msgid:
-        e["msgId"] = msgid
-    if folder:
-        e["folderName"] = folder
-    if ftype:
-        e["folderType"] = ftype
-    if dest:
+class FakeIMAP:
+    """Минимальный mock imaplib-соединения: папки -> {uid: L}."""
+
+    def __init__(self, folders, uv=1712345678, caps=("UIDPLUS", "IMAP4REV1"),
+                 uv_given=True, reselect_uv=None, noselect=(),
+                 uid_after_header=False, fetch_fail=0, errors=()):
+        self.folders = dict(folders)
+        self.capabilities = list(caps)
+        self.uv, self.uv_given, self.reselect_uv = uv, uv_given, reselect_uv
+        self.noselect, self.uid_after_header, self.fetch_fail = noselect, uid_after_header, fetch_fail
+        self.errors = dict(errors)
+        self.selected, self.literal = None, None
+        self.expunged, self.stored, self.reselects = [], [], 0
+
+    # ---------------------------------------------------------- служебное
+    def _resolve(self, name):
+        n = name[1:-1] if (name.startswith('"') and name.endswith('"') and len(name) > 2) else name
+        if n in self.folders:
+            return n
+        for k in self.folders:
+            if k == Y.decode_mod_utf7(n):
+                return k
+        return None
+
+    def _hdr(self, l):
+        return ("Message-ID: %s\r\nFrom: %s\r\nSubject: %s\r\nDate: %s\r\n\r\n"
+                % (l.msgid, l.frm, l.subject, l.date_hdr)).encode()
+
+    def _range_uids(self, keys, by_seq=False):
+        box = self.folders[self.selected]
+        if by_seq:
+            m = re.match(r"(\d+):(\d+)$", keys)
+            uids = sorted(box, key=int)
+            if m:
+                lo, hi = int(m.group(1)), int(m.group(2))
+                seq = uids[max(0, lo - 1):hi]
+            else:
+                seq = [uids[int(keys) - 1]] if 0 < int(keys) <= len(uids) else []
+            return [box[u] for u in seq]
+        return [box[u] for u in keys.split(",") if u in box]
+
+    # ------------------------------------------------------------- интерфейс
+    def select(self, folder, readonly=False):
+        if "SELECT" in self.errors:
+            raise self.errors["SELECT"]
+        real = self._resolve(folder)
+        if real is None:
+            raise imaplib.IMAP4.error("NO no such mailbox")
+        self.selected = real
+        if self.reselect_uv is not None:
+            self.uv, self.reselect_uv = self.reselect_uv, None
+        return ("OK", [b"%d" % len(self.folders[real])])
+
+    def response(self, name):
+        if name == "UIDVALIDITY" and self.selected and self.uv_given:
+            return ("OK", [b"%d" % self.uv])
+        return ("OK", [None])
+
+    def list(self):
+        if "LIST" in self.errors:
+            raise self.errors["LIST"]
+        out = []
+        for k in self.folders:
+            attr = (r"(\Noselect \HasNoChildren)" if k in self.noselect
+                    else r"(\HasNoChildren)")
+            out.append((r'%s "/" "%s"' % (attr, k)).encode())
+        return ("OK", out)
+
+    def _search(self, args):
+        text = " ".join((a.decode() if isinstance(a, bytes) else str(a))
+                        for a in args if a is not None)
+        since = re.search(r"SINCE (\d{1,2}-\w{3}-\d{4})", text)
+        before = re.search(r"BEFORE (\d{1,2}-\w{3}-\d{4})", text)
+        days = Y.day_span(since.group(1) if since else None,
+                          before.group(1) if before else None)
+        lit = self.literal
+        out = []
+        for uid, l in sorted(self.folders[self.selected].items(), key=lambda kv: int(kv[0])):
+            idt = Y.parse_internaldate(l.idate)
+            if idt is None or Y.idate_msk_day(idt) not in days:
+                continue
+            if lit is not None:
+                if lit.decode("utf-8", "replace").lower() not in l.subject.lower():
+                    continue
+            out.append(uid)
+        return out
+
+    def uid(self, cmd, *args):
+        if cmd == "SEARCH":
+            if "SEARCH" in self.errors:
+                raise self.errors["SEARCH"]
+            if self.selected is None:
+                raise imaplib.IMAP4.error("BAD no folder selected")
+            uids = self._search(args)
+            return ("OK", [b" ".join(u.encode() for u in uids)])
+        if cmd == "FETCH":
+            if "FETCH" in self.errors:
+                raise self.errors["FETCH"]
+            if not self.folders.get(self.selected):
+                return ("OK", [None])
+            if self.fetch_fail > 0:
+                self.fetch_fail -= 1
+                return ("OK", [])
+            out = []
+            for l in self._range_uids(args[0].decode() if isinstance(args[0], bytes) else args[0]):
+                hdr = self._hdr(l)
+                if self.uid_after_header:
+                    meta = ('BODY[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)] {%d} '
+                            'UID %s FLAGS (%s) INTERNALDATE "%s"'
+                            % (len(hdr), l.uid, l.flags, l.idate))
+                else:
+                    meta = ('UID %s FLAGS (%s) INTERNALDATE "%s" '
+                            'BODY[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)] {%d}'
+                            % (l.uid, l.flags, l.idate, len(hdr)))
+                out.append((meta.encode(), hdr))
+            return ("OK", out)
+        if cmd == "STORE":
+            self.stored.append((self.selected, args[0]))
+            return ("OK", [None])
+        if cmd == "EXPUNGE":
+            u = args[0].decode() if isinstance(args[0], bytes) else str(args[0])
+            self.expunged.append((self.selected, u))
+            self.folders[self.selected].pop(u, None)
+            return ("OK", [b"%s" % u.encode()])
+        raise imaplib.IMAP4.error("BAD unexpected: %s" % cmd)
+
+    def fetch(self, rng, spec):
+        """Для fallback-скана (без UID FETCH): seq -> письма."""
+        if "FETCH" in self.errors:
+            raise self.errors["FETCH"]
+        out = []
+        for l in self._range_uids(rng, by_seq=True):
+            hdr = ("Message-ID: %s\r\n\r\n" % l.msgid).encode()
+            meta = ('UID %s INTERNALDATE "%s" BODY[HEADER.FIELDS (MESSAGE-ID)] {%d}'
+                    % (l.uid, l.idate, len(hdr)))
+            out.append((meta.encode(), hdr))
+        return ("OK", out)
+
+    def logout(self):
+        return ("BYE", [b""])
+
+
+def mkrec(email_addr, uid, instances=None, folder="inbox", **kw):
+    r = {"email": email_addr, "uid": uid, "external": False, "skip": False,
+         "recv_iso": "2026-12-01T09:30:00Z", "mid0": "M1",
+         "folder": folder, "folder_guess": False, "instances": instances or [],
+         "hits": [], "checked": set(), "incomplete": set(), "imap_err": None,
+         "result": None, "folders": [], "audit_note": "", "seen_mids": set()}
+    r.update(kw)
+    return r
+
+
+def instance(mid="M1", folder="INBOX", purged=False):
+    return {"mid": mid, "purged": purged, "folder": folder, "last": ("", "")}
+
+
+def patch_connect(fake):
+    return mock.patch.object(Y, "connect_box", return_value={"conn": fake, "token": "T",
+                                                             "user": "u@mjr.ru", "env": ENV})
+
+
+# ---------------------------------------------------------------- каталог
+USERS = [{"id": "1001", "email": "a@mjr.ru", "aliases": ["a1@mjr.ru", "A2@mjr.ru"]},
+         {"id": "1002", "email": "b@mjr.ru"},
+         {"id": "1003", "email": "c@mjr.ru"},
+         {"id": "2000", "email": "sender@mjr.ru"}]
+
+LOGIN_BY_UID = {u["id"]: u["email"] for u in USERS}
+
+
+class TestCatalog(unittest.TestCase):
+    def _serve(self, user_list):
+        def fake(url, token, **kw):
+            if "directory/v1" in url:
+                return 200, {"users": user_list}
+            if "directory" in url:
+                return 200, {"items": user_list, "total": len(user_list)}
+            return 200, {}
+        return fake
+
+    def test_new_api_with_aliases(self):
+        with mock.patch.object(Y, "http_get_json", self._serve(USERS)):
+            dmap, dcanon = Y.directory_map(ORG, TOK)
+        self.assertEqual(dmap["a@mjr.ru"], "1001")
+        self.assertEqual(dmap["a1@mjr.ru"], "1001")
+        self.assertEqual(dmap["a2@mjr.ru"], "1001")
+        self.assertEqual(dcanon["1001"], "a@mjr.ru")
+
+    def test_old_api_fallback(self):
+        def fake(url, token, **kw):
+            if "directory/v1" in url:
+                return 200, {"users": USERS}
+            return 599, {}
+        with mock.patch.object(Y, "http_get_json", fake):
+            dmap, dcanon = Y.directory_map(ORG, TOK)
+        self.assertEqual(dmap["c@mjr.ru"], "1003")
+
+
+# ------------------------------------------------------------ norm_uid (сц.22)
+class TestNormUid(unittest.TestCase):
+    def test_int_str_leading_zero_same_uid(self):
+        self.assertEqual(Y.norm_uid(1001), "1001")
+        self.assertEqual(Y.norm_uid("1001"), "1001")
+        self.assertEqual(Y.norm_uid("01001"), "1001")
+        self.assertEqual(Y.norm_uid(1001), Y.norm_uid("01001"))
+        self.assertEqual(Y.norm_uid("66015745741163000001"), "66015745741163000001")
+        self.assertIsNone(Y.norm_uid("abc"))
+        self.assertIsNone(Y.norm_uid(None))
+
+    def test_events_mixed_uid_types_collected(self):
+        """Сц.22: userUid приходит int и str с нулём — события группируются."""
+        events = [
+            {"eventType": "message_receive", "userUid": 1001, "mid": "M1", "date": "2026-12-01T09:30:00Z"},
+            {"eventType": "message_receive", "userUid": "01001", "mid": "M1", "date": "2026-12-01T09:31:00Z"},
+        ]
+        for e in events:
+            e["msgId"] = MSGID
+        self.assertEqual(len(Y.instances_in_box(events, MSGID)), 1)
+
+
+# ---------------------------------------------------------- audit_query (сц.20)
+class TestAuditQuery(unittest.TestCase):
+    def _ok(self, events, npages=1):
+        def fake(url, token, **kw):
+            self.calls.append(url)
+            return 200, {"events": events, **({"nextPageToken": "p2"} if npages > 1 else {})}
+        return fake
+
+    def setUp(self):
+        self.calls = []
+
+    def test_pagination_and_client_filter(self):
+        pages = [{"events": [self._ev(1001), self._ev(1002)], "nextPageToken": "p2"},
+                 {"events": [self._ev(1003)]}]
+        n = {"i": 0}
+        def fake(url, token, **kw):
+            n["i"] += 1
+            return 200, pages[min(n["i"] - 1, 1)]
+        with mock.patch.object(Y, "http_get_json", fake):
+            evs = Y.audit_query(ORG, TOK, {"types": ("message_receive",)},
+                                client_uids={"1001"})
+        self.assertEqual([e["userUid"] for e in evs], [1001])
+
+    def _ev(self, uid):
+        return {"eventType": "message_receive", "userUid": uid, "uniqId": "u%d" % uid,
+                "mid": "M%d" % uid, "msgId": MSGID, "date": "2026-12-01T09:30:00Z"}
+
+    def test_dedup_by_uniqid(self):
+        e1 = self._ev(1001)
+        e2 = dict(self._ev(1001))
+        with mock.patch.object(Y, "http_get_json", self._ok([e1, e2])):
+            evs = Y.audit_query(ORG, TOK, {})
+        self.assertEqual(len(evs), 1)
+
+    def test_repeat_page_token_is_error(self):
+        n = {"i": 0}
+        def fake(url, token, **kw):
+            n["i"] += 1
+            return 200, {"events": [self._ev(1)], "nextPageToken": "same"}
+        with mock.patch.object(Y, "http_get_json", fake), mock.patch.object(Y.time, "sleep", lambda s: None):
+            self.assertRaises(RuntimeError, Y.audit_query, ORG, TOK, {})
+
+    def test_max_pages(self):
+        def fake(url, token, **kw):
+            return 200, {"events": [self._ev(1)], "nextPageToken": "more"}
+        with mock.patch.object(Y, "http_get_json", fake), \
+             mock.patch.object(Y, "AUDIT_MAX_PAGES", 3), \
+             mock.patch.object(Y.time, "sleep", lambda s: None):
+            self.assertRaises(RuntimeError, Y.audit_query, ORG, TOK, {})
+
+    def test_http_429_retry_after(self):
+        """Сц.20: HTTP 429 + Retry-After — пауза и повтор, затем успех."""
+        calls, sleeps = [], []
+        def fake_urlopen(req, **kw):
+            calls.append(req.full_url)
+            if len(calls) == 1:
+                raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests",
+                                             {"Retry-After": "0"}, io.BytesIO(b""))
+            return FakeResp({"events": [], "nextPageToken": None})
+        class FakeResp:
+            def __init__(self, obj): self.b = json.dumps(obj).encode()
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            @property
+            def status(self): return 200
+            def read(self): return self.b
+        with mock.patch.object(Y.urllib.request, "urlopen", fake_urlopen), \
+                mock.patch.object(Y.time, "sleep", lambda s: sleeps.append(s)):
+            st, d = Y.http_get_json("https://x/y", TOK)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(sleeps)
+
+    def test_429_error_after_max_retries(self):
+        def fake_urlopen(req, **kw):
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests",
+                                         {"Retry-After": "0"}, io.BytesIO(b""))
+        with mock.patch.object(Y.urllib.request, "urlopen", fake_urlopen), \
+                mock.patch.object(Y.time, "sleep", lambda s: None):
+            st, d = Y.http_get_json("https://x/y", TOK, retries=2)
+        self.assertEqual(st, 599)   # сеть не восстановлена -> 599 после ретраев
+
+
+# ----------------------------------- экземпляры и аудит окна (сц. 3–7)
+def ev(t, etype="message_receive", uid="1001", mid="M1", msgid=MSGID,
+       folder=None, folder_name="", dest=None, dest_folder="",
+       to="", cc="", bcc="", frm="spam@example.com", subj="Тестовое письмо"):
+    # Реальный аудит: userLogin — полный email ящика; folderType — системная
+    # папка (message_trash несёт "trash", message_move — папку назначения).
+    if folder is None:
+        folder = "trash" if etype == "message_trash" else "inbox"
+    e = {"eventType": etype, "date": t, "orgId": 7826952, "userUid": uid,
+         "userLogin": LOGIN_BY_UID.get(str(uid), "u%s@x.ru" % uid),
+         "uniqId": "%s-%s-%s" % (etype, uid, mid),
+         "msgId": msgid, "mid": mid, "destMid": None,
+         "folderType": folder, "folderName": folder_name,
+         "subject": subj, "from": frm, "to": to, "cc": cc, "bcc": bcc}
+    if etype == "message_copy":
         e["destMid"] = dest
+        if dest_folder in Y.FOLDER_TYPE_MAP:
+            e["destFolderType"], e["destFolderName"] = dest_folder, ""
+        else:
+            e["destFolderType"], e["destFolderName"] = "", dest_folder
     return e
 
 
-# --------------------------------------------------------------- мок IMAP
-class FakeConn:
-    """Имитация imaplib: сценарии SELECT/response/SEARCH/FETCH/STORE/EXPUNGE.
-
-    Контракт как у реального imaplib:
-      select(folder) -> ('OK', [b'35']) — 35 = EXISTS в результате select;
-      response('UIDVALIDITY') -> ('UIDVALIDITY', [b'555']) — отдельный ответ.
-    """
-
-    def __init__(self, sequence, capabilities=(b"IMAP4REV1", b"UIDPLUS")):
-        self.seq = list(sequence)      # [(name_prefix, args_check, result | Exception)]
-        self.capabilities = capabilities
-        self.calls = []
-        self.selects = []              # (имя папки, readonly)
-
-    def _pop(self, name, args):
-        self.calls.append((name, args))
-        for i, (n, a, r) in enumerate(self.seq):
-            if not name.startswith(n):
-                continue
-            del self.seq[i]
-            if isinstance(r, Exception):
-                raise r
-            return r
-        raise AssertionError("нет заготовки для %s (осталось: %s)" % (name, self.seq))
-
-    def select(self, folder, readonly=False):
-        self.selects.append((folder, readonly))
-        return self._pop("select", folder)
-
-    def response(self, code):
-        return self._pop("response:%s" % code, code)
-
-    def list(self):
-        return self._pop("list", None)
-
-    def uid(self, verb, *args):
-        parts = [a.decode("ascii", "replace") if isinstance(a, (bytes, bytearray))
-                 else str(a) for a in args[:2]]
-        return self._pop("uid:%s:%s" % (verb, "|".join(parts)), args)
-
-    def fetch(self, rng, spec):
-        return self._pop("fetch:%s:%s" % (rng, spec), (rng, spec))
-
-    def store(self, *a):
-        return self._pop("store", a)
-
-    def close(self):
-        return self._pop("close", None)
-
-    def shutdown(self):
-        pass
-
-    def logout(self):
-        pass
-
-
-def sel_seq(exists=b"35", uv=b"555"):
-    """Заготовки SELECT+response по реальному контракту imaplib."""
-    return [("select", None, ("OK", [exists])),
-            ("response:UIDVALIDITY", None, ("UIDVALIDITY", [uv]))]
-
-
-def sel_ok_no_uv(exists=b"35"):
-    return [("select", None, ("OK", [exists])),
-            ("response:UIDVALIDITY", None, ("OK", [None]))]
-
-
-def search_ok(uids=b""):
-    return ("OK", [uids or b""])
-
-
-def fetch_data(meta, body=b""):
-    return ("OK", [(meta, body)])
-
-
-HDR = (b"Message-ID: <12345@mail.ru>\r\nSubject: Test\r\n"
-       b"From: Sender <s@x.com>\r\nDate: Mon, 21 Dec 2026 11:59:49 +0300\r\n\r\n")
-
-# канонические заготовки FETCH: meta содержит UID/FLAGS/INTERNALDATE/длину,
-# body — сами заголовки (как отдаёт реальный imaplib)
-HDR_META = (b"* 1 FETCH (UID 10 FLAGS (\\Seen) INTERNALDATE "
-            b"\"21-Dec-2026 14:59:49 +0300\" "
-            b"BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)] {95}\r\n")
-HDR_META_2 = (b"* 2 FETCH (UID 11 FLAGS () INTERNALDATE "
-              b"\"21-Dec-2026 15:00:01 +0300\" "
-              b"BODY[HEADER.FIELDS (MESSAGE-ID)] {24}\r\nMessage-ID: <other@x.ru>\r\n\r\n)")
-MIDONLY_META = (b"* 1 FETCH (UID 10 INTERNALDATE "
-                b"\"21-Dec-2026 14:59:49 +0300\" "
-                b"BODY[HEADER.FIELDS (MESSAGE-ID)] {18}\r\n")
-OTHER_META = (b"* 1 FETCH (UID 10 INTERNALDATE "
-              b"\"21-Dec-2026 14:59:49 +0300\" "
-              b"BODY[HEADER.FIELDS (MESSAGE-ID)] {23}\r\nMessage-ID: <other@x.ru>\r\n\r\n")
-
-
-# ------------------------------------------------------------------ тесты
-class TestCore(unittest.TestCase):
-
-    def test_norm_mid(self):
-        self.assertEqual(yr.norm_mid("  <A@X> "), "A@X")
-        self.assertEqual(yr.norm_mid("<A@x>"), "<A@x>".strip("<>").strip())
-
-    def test_first_email(self):
-        self.assertEqual(yr._first_email('"Ivan" <ivan@mjr.ru>, cc@x'), "ivan@mjr.ru")
-        self.assertEqual(yr._first_email(None), "")
-
-    def test_norm_uid(self):
-        # строка и int приводятся к единой строке цифр
-        self.assertEqual(yr.norm_uid("888"), "888")
-        self.assertEqual(yr.norm_uid(888), "888")
-        self.assertEqual(yr.norm_uid("0888"), "888")
-        self.assertEqual(yr.norm_uid(" 888 "), "888")
-        self.assertIsNone(yr.norm_uid(None))
-        self.assertIsNone(yr.norm_uid(""))
-        self.assertIsNone(yr.norm_uid("abc"))
-        self.assertIsNone(yr.norm_uid(0))
-        self.assertIsNone(yr.norm_uid(True))
-
-    def test_parse_iso_milliseconds(self):
-        d = yr.parse_iso("2026-12-21T11:59:49.123+03:00")
-        self.assertEqual((d.microsecond, d.utcoffset()), (123000, timedelta(0)))
-        d2 = yr.parse_iso("2026-12-21T08:59:49.5Z")
-        self.assertEqual(d2.astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S"),
-                         "2026-12-21 11:59:49")
-
-    def test_imap_range_midnight(self):
-        # письмо около полуночи — диапазон расширяется на соседний день
-        d = datetime(2026, 12, 21, 23, 59, 50, tzinfo=MSK)
-        s, b = yr.imap_range_for(d)
-        self.assertEqual((s, b), ("21-Dec-2026", "23-Dec-2026"))
-        d = datetime(2026, 12, 21, 0, 1, 0, tzinfo=MSK)
-        s, b = yr.imap_range_for(d)
-        self.assertEqual((s, b), ("20-Dec-2026", "22-Dec-2026"))
-        d = datetime(2026, 12, 21, 12, 0, 0, tzinfo=MSK)
-        s, b = yr.imap_range_for(d)
-        self.assertEqual((s, b), ("21-Dec-2026", "22-Dec-2026"))
-
-    def test_exc_kind(self):
-        self.assertEqual(yr.exc_kind(TimeoutError()), "таймаут")
-        self.assertEqual(yr.exc_kind(ConnectionError("conn reset")), "TCP")
-        self.assertEqual(yr.exc_kind(Exception("EOF in violation of protocol")), "EOF")
-
-    def test_decode_hdr_utf8(self):
-        import base64 as b64
-        raw = "=?UTF-8?B?%s?=" % b64.b64encode("Проверка письма".encode("utf-8")).decode()
-        self.assertEqual(yr.decode_hdr(raw), "Проверка письма")
-
-    def test_match_audit_folder(self):
-        folders = [("INBOX", False), ("Trash", False), ("Archive|2025", False),
-                   ('"\xd0\x90\xd1\x80\xd1\x85\xd0\xb8\xd0\xb2"', False)]
-        self.assertEqual(yr.match_audit_folder("входящие", folders), "INBOX")
-        self.assertEqual(yr.match_audit_folder("Trash", folders), "Trash")
-        self.assertEqual(yr.match_audit_folder("2025", folders), "Archive|2025")
-        self.assertIsNone(yr.match_audit_folder("Несуществует", folders))
-
-    def test_day_span(self):
-        # резервный скан должен покрывать весь диапазон дат, включая соседние дни
-        self.assertEqual(yr.day_span("21-Dec-2026", "22-Dec-2026"), ["21-Dec-2026"])
-        self.assertEqual(yr.day_span("21-Dec-2026", "23-Dec-2026"),
-                         ["21-Dec-2026", "22-Dec-2026"])
-        self.assertEqual(yr.day_span("31-Dec-2026", "03-Jan-2027"),
-                         ["31-Dec-2026", "01-Jan-2027", "02-Jan-2027"])
-        self.assertEqual(yr.day_span("21-Dec-2026"), ["21-Dec-2026"])
-        self.assertEqual(yr.day_span("мусор", None), [])
-
-
-class TestDirectory(unittest.TestCase):
-    """Каталог: недоступен/неполный/пустой/дубли страниц/алиасы/UID."""
-
-    def test_unexpected_json(self):
-        # HTTP 200 с неожиданной структурой = ошибка каталога
-        with patch.object(yr, "http_get_json", return_value=(200, {"oops": 1})):
-            self.assertIsNone(yr.directory_map_new(1, "t"))
-        with patch.object(yr, "http_get_json", return_value=(500, {})):
-            self.assertIsNone(yr.directory_map_new(1, "t"))
-
-    def test_empty_catalog_is_error(self):
-        # пустой каталог ≠ «все внешние»
-        with patch.object(yr, "http_get_json", return_value=(200, {"items": [], "total": 0})):
-            self.assertIsNone(yr.directory_map_new(1, "t"))
-
-    def test_incomplete_pagination(self):
-        # без total (или без items) каталог непроверен на полноту -> ошибка
-        with patch.object(yr, "http_get_json",
-                          return_value=(200, {"items": [{"id": 5, "email": "a@mjr.ru"}]})):
-            self.assertIsNone(yr.directory_map_new(1, "t"))
-
-    def test_empty_page_below_total(self):
-        # пустая страница при offset < total: пагинация неполная, а не бесконечный повтор
-        with patch.object(yr, "http_get_json",
-                          return_value=(200, {"items": [], "total": 5})):
-            self.assertIsNone(yr.directory_map_new(1, "t"))
-
-    def test_duplicate_pages_detected(self):
-        # повтор пользователя на следующей странице = дублирование страниц -> ошибка
-        pages = [
-            (200, {"items": [{"id": 1, "email": "a@mjr.ru"}], "total": 2}),
-            (200, {"items": [{"id": 1, "email": "a@mjr.ru"}], "total": 2}),
-        ]
-        with patch.object(yr, "http_get_json", side_effect=pages):
-            self.assertIsNone(yr.directory_map_new(1, "t"))
-
-    def test_ok_with_aliases(self):
-        d = {"items": [{"id": 7, "email": "a@mjr.ru", "aliases": ["al@mjr.ru"]},
-                       {"id": 8, "default_email": "b@mjr.ru"},
-                       {"id": "bad", "email": "c@mjr.ru"}], "total": 2}
-        with patch.object(yr, "http_get_json", return_value=(200, d)):
-            self.assertIsNone(yr.directory_map_new(1, "t"))  # запись с некорректным uid
-        d["items"] = d["items"][:2]
-        with patch.object(yr, "http_get_json", return_value=(200, d)):
-            got, canon = yr.directory_map_new(1, "t")
-        # uid строкой; алиасы и основной адрес -> один uid; канонический адрес — 1-й основной
-        self.assertEqual(got, {"a@mjr.ru": "7", "al@mjr.ru": "7", "b@mjr.ru": "8"})
-        self.assertEqual(canon, {"7": "a@mjr.ru", "8": "b@mjr.ru"})
-
-    def test_uid_int_and_string_are_same_user(self):
-        # Directory вернул id=888 (integer), аудит — userUid="888" (string): один uid
-        d = {"items": [{"id": 888, "email": "u888@example.com"}], "total": 1}
-        with patch.object(yr, "http_get_json", return_value=(200, d)):
-            got, canon = yr.directory_map_new(1, "t")
-        self.assertEqual(got["u888@example.com"], yr.norm_uid("888"))
-        self.assertEqual(got["u888@example.com"], "888")
-
-    def test_old_fallback(self):
-        with patch.object(yr, "http_get_json",
-                          side_effect=lambda *a, **k: (200, {"users": [{"id": 9, "email": "x@mjr.ru"}]})):
-            got, canon = yr.directory_map(1, "t")
-        self.assertEqual(got, {"x@mjr.ru": "9"})
-        self.assertEqual(canon, {"9": "x@mjr.ru"})
-
-
-class TestAudit(unittest.TestCase):
-    """Пагинация, ретраи страниц, 429/Retry-After, фильтр по uid."""
-
-    def setUp(self):
-        yr.API_CALLS[0] = 0
-
-    def test_page_token_repeat_fails(self):
-        # повтор pageToken = аварийное завершение
-        calls = []
-
-        def fake(url, token):
-            calls.append(url)
-            if "pageToken" in url:
-                return 200, {"events": [{"uniqId": "z", "eventType": "message_receive"}],
-                             "nextPageToken": "SAME"}
-            return 200, {"events": [], "nextPageToken": "SAME"}
-
-        with patch.object(yr, "http_get_json", side_effect=fake):
-            with self.assertRaises(RuntimeError):
-                yr.audit_fetch(1, "t", "?pageSize=100")
-        self.assertLess(len(calls), 10)
-
-    def test_599_retried_per_page(self):
-        vals = [(599, {}), (599, {}), (200, {"events": [{"uniqId": "a"}]})]
-        with patch.object(yr, "http_get_json", side_effect=vals), \
-                patch.object(yr.time, "sleep"):
-            ev = yr.audit_fetch(1, "t", "?pageSize=100")
-        self.assertEqual(len(ev), 1)
-
-    def test_599_exhausted(self):
-        with patch.object(yr, "http_get_json", return_value=(599, {})), \
-                patch.object(yr.time, "sleep"):
-            with self.assertRaises(RuntimeError):
-                yr.audit_fetch(1, "t", "?pageSize=100")
-
-    def test_http_403_no_retry(self):
-        vals = [(403, {}), (200, {"events": []})]
-        with patch.object(yr, "http_get_json", side_effect=vals):
-            with self.assertRaises(RuntimeError):
-                yr.audit_fetch(1, "t", "?pageSize=100")
-
-    def test_429_retry_after(self):
-        import urllib.error as ue
-        import urllib.request as urq
-        import io
-        import json as j
-
-        class HE(ue.HTTPError):
-            def __init__(self, code, hdrs=None):
-                super().__init__(url="u", code=code, msg="m", hdrs=hdrs, fp=io.BytesIO(b""))
-        calls = []
-
-        def fake_urlopen(req, context=None, timeout=None):
-            calls.append(req)
-            if len(calls) == 1:
-                raise HE(429, {"Retry-After": "1"})
-
-            class R(io.BytesIO):
-                status = 200
-
-                def __enter__(self):
-                    return self
-
-                def __exit__(self, *a):
-                    return False
-            return R(j.dumps({"events": []}).encode())
-
-        with patch.object(urq, "urlopen", side_effect=fake_urlopen), \
-                patch.object(yr.time, "sleep") as sl:
-            st, d = yr.http_get_json("http://x", "t")
-        self.assertEqual(st, 200)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(sl.call_args[0][0], 1)   # пауза из Retry-After
-
-    def test_windowed_overlap(self):
-        # сегменты соседние перекрываются на SEG_OVERLAP секунд и покрывают всё окно
-        calls = []
-
-        def fake(org, token, q, tu=None):
-            import urllib.parse as up
-            a = up.parse_qs(q).get("afterDate", [None])[0]
-            b = up.parse_qs(q).get("beforeDate", [None])[0]
-            calls.append((yr.parse_iso(a), yr.parse_iso(b)))
-            return []
-
-        with patch.object(yr, "audit_fetch", side_effect=fake), \
-                patch.object(yr.time, "sleep"):
-            yr.audit_fetch_windowed(1, "t", "?x",
-                                    iso("2026-12-20T00:00:00Z").isoformat(),
-                                    iso("2026-12-20T03:20:00Z").isoformat())
-        self.assertGreater(len(calls), 1)   # окно 200 мин > 45 -> больше одного сегмента
-        for (s1, e1), (s2, e2) in zip(calls, calls[1:]):
-            self.assertEqual(e1 - s2, timedelta(seconds=yr.SEG_OVERLAP))
-        self.assertLessEqual(calls[0][0], yr.parse_iso("2026-12-20T00:00:00Z"))
-        self.assertGreaterEqual(calls[-1][1], yr.parse_iso("2026-12-20T03:20:00Z"))
-
-    def test_windowed_error_is_fatal(self):
-        # ошибка сегмента = аудит неполный -> RuntimeError
-        def fake(org, token, q, tu=None):
-            raise RuntimeError("audit API HTTP 500")
-        with patch.object(yr, "audit_fetch", side_effect=fake), \
-                patch.object(yr.time, "sleep"):
-            with self.assertRaises(RuntimeError):
-                yr.audit_fetch_windowed(1, "t", "?x",
-                                        iso("2026-12-20T00:00:00Z").isoformat(),
-                                        iso("2026-12-20T02:00:00Z").isoformat())
-
-    def test_filter_by_uids(self):
-        # фильтр по нормализованному userUid (строка и int приводятся к одному виду)
-        ev = [fake_event("message_receive", iso("2026-12-21T10:00:00Z").isoformat(),
-                         login, u, mid="m1")
-              for login, u in (("ivan@mjr.ru", 5), ("stranger@x.ru", 6))]
-        with patch.object(yr, "http_get_json",
-                          return_value=(200, {"events": ev, "nextPageToken": None})):
-            out = yr.audit_fetch(1, "t", "?pageSize=100", target_uids={"5"})
-        self.assertEqual(len(out), 1)
-        self.assertEqual(yr.norm_uid(out[0]["userUid"]), "5")
-
-
 class TestInstances(unittest.TestCase):
-    """Экземпляры: сортировка событий, копии, статус ящика."""
-
-    def setUp(self):
-        self.t0 = iso("2026-12-21T11:59:49Z").isoformat()
-        self.t1 = iso("2026-12-21T12:00:00Z").isoformat()
-        self.t2 = iso("2026-12-21T12:01:00Z").isoformat()
-        self.t3 = iso("2026-12-21T12:02:00Z").isoformat()
-
-    def _ev(self, et, t, mid, folder=None, ftype=None, dest=None):
-        return fake_event(et, t, "u@mjr.ru", "5", mid=mid, msgid="A@X",
-                          folder=folder, ftype=ftype, dest=dest)
-
-    def test_copy_purge_keeps_original(self):
-        # копия (destMid) — отдельный экземпляр; purge копии НЕ удаляет оригинал
-        ev = [self._ev("message_receive", self.t0, "M1", ftype="inbox"),
-              self._ev("message_copy", self.t1, "M1", dest="M2"),
-              self._ev("message_purge", self.t2, "M2")]
-        state, inst = yr.box_state(ev, "A@X")
-        self.assertEqual(state, "alive")
+    def test_rule_custom_folder(self):
+        """Сц.3: письмо положено правилом в пользовательскую папку."""
+        evs = [ev("2026-12-01T09:30:00Z", folder="", folder_name="Заказы")]
+        inst = Y.instances_in_box(evs, MSGID)
         self.assertEqual(len(inst), 1)
+        self.assertEqual(inst[0]["folder"], "Заказы")
         self.assertFalse(inst[0]["purged"])
-        # полный список экземпляров: оригинал жив, копия удалена окончательно
-        full = yr.instances_in_box(ev, "A@X")
-        self.assertEqual(len(full), 2)
-        by_mid = {x["mid"]: x for x in full}
-        self.assertFalse(by_mid["M1"]["purged"])
-        self.assertTrue(by_mid["M2"]["purged"])
 
-    def test_all_purged(self):
-        ev = [self._ev("message_receive", self.t0, "M1", ftype="inbox"),
-              self._ev("message_copy", self.t1, "M1", dest="M2"),
-              self._ev("message_purge", self.t2, "M1"),
-              self._ev("message_purge", self.t3, "M2")]
-        self.assertEqual(yr.box_state(ev, "A@X")[0], "purged")
-        full = yr.instances_in_box(ev, "A@X")
-        self.assertTrue(all(x["purged"] for x in full))
+    def test_moved_after_delivery(self):
+        """Сц.4: приём в INBOX, затем перемещение в Архив."""
+        evs = [ev("2026-12-01T09:30:00Z"),
+               ev("2026-12-01T09:35:00Z", etype="message_move", folder="archive")]
+        inst = Y.instances_in_box(evs, MSGID)
+        self.assertEqual(inst[0]["folder"], "Archive")
 
-    def test_move_to_trash(self):
-        ev = [self._ev("message_receive", self.t0, "M1", ftype="inbox"),
-              self._ev("message_move", self.t1, "M1", ftype="trash")]
-        state, inst = yr.box_state(ev, "A@X")
-        self.assertEqual(state, "alive")
-        self.assertEqual(inst[0]["folder"], "Trash")   # folderType trash -> IMAP-имя
+    def test_two_instances_copy(self):
+        """Сц.5: оригинал + копия — два экземпляра, второй mid из destMid."""
+        evs = [ev("2026-12-01T09:30:00Z"),
+               ev("2026-12-01T09:36:00Z", etype="message_copy", dest="M2",
+                  dest_folder="")]
+        inst = Y.instances_in_box(evs, MSGID)
+        self.assertEqual({i["mid"] for i in inst}, {"M1", "M2"})
+        self.assertEqual(len(inst), 2)
 
-    def test_no_events(self):
-        self.assertEqual(yr.box_state([], "A@X")[0], "no_events")
+    def test_in_trash(self):
+        """Сц.6: письмо в корзине."""
+        evs = [ev("2026-12-01T09:30:00Z"),
+               ev("2026-12-01T09:40:00Z", etype="message_trash")]
+        inst = Y.instances_in_box(evs, MSGID)
+        self.assertEqual(inst[0]["folder"], "Trash")
 
-    def test_unrelated_events_ignored(self):
-        ev = [self._ev("message_receive", self.t0, "M1", ftype="inbox")]
-        self.assertEqual(yr.box_state(ev, "OTHER@X")[0], "no_events")
+    def test_purged(self):
+        """Сц.7: письмо ранее окончательно удалено."""
+        evs = [ev("2026-12-01T09:30:00Z"),
+               ev("2026-12-01T10:00:00Z", etype="message_trash"),
+               ev("2026-12-01T11:00:00Z", etype="message_purge")]
+        inst = Y.instances_in_box(evs, MSGID)
+        self.assertTrue(inst[0]["purged"])
+        self.assertIsNone(inst[0]["folder"])
 
-    def test_events_reverse_order(self):
-        # события приходят в обратном хронологическом порядке: purge первым.
-        # Сортировка по фактической дате обязательна, иначе «последнее» событие
-        # будет receive и экземпляр ошибочно признается живым.
-        ev = [self._ev("message_purge", self.t2, "M1"),
-              self._ev("message_receive", self.t0, "M1", ftype="inbox")]
-        full = yr.instances_in_box(ev, "A@X")
-        self.assertEqual(len(full), 1)
-        self.assertTrue(full[0]["purged"])
-        state, _ = yr.box_state(ev, "A@X")
-        self.assertEqual(state, "purged")
-
-    def test_copy_without_own_events_unknown_folder(self):
-        # копия без собственных событий: местоположение неопределённо (folder=None)
-        ev = [self._ev("message_receive", self.t0, "M1", ftype="inbox"),
-              self._ev("message_copy", self.t1, "M1", dest="M2")]
-        full = yr.instances_in_box(ev, "A@X")
-        by_mid = {x["mid"]: x for x in full}
-        self.assertIsNone(by_mid["M2"]["folder"])
-        self.assertFalse(by_mid["M2"]["purged"])
-        # известная папка копии берётся из destFolderName/destFolderType
-        ev2 = [self._ev("message_receive", self.t0, "M1", ftype="inbox"),
-               self._ev("message_copy", self.t1, "M1", dest="M3")]
-        ev2[1]["destFolderName"] = "Архив"
-        by_mid = {x["mid"]: x for x in yr.instances_in_box(ev2, "A@X")}
-        self.assertEqual(by_mid["M3"]["folder"], "Архив")
-
-    def test_copy_dest_folder_type(self):
-        e = {"eventType": "message_copy", "destFolderType": "trash", "destMid": "M2"}
-        self.assertEqual(yr.copy_dest_folder(e), "Trash")   # системная папка -> IMAP-имя
-        self.assertIsNone(yr.copy_dest_folder({}))
+    def test_copy_dest_folder_unknown(self):
+        evs = [ev("2026-12-01T09:30:00Z"),
+               ev("2026-12-01T09:36:00Z", etype="message_copy", dest="M2")]
+        inst = Y.instances_in_box(evs, MSGID)
+        copy = [i for i in inst if i["mid"] == "M2"][0]
+        self.assertIsNone(copy["folder"])
 
 
-class TestBoxStatus(unittest.TestCase):
-    """Итоговый статус ящика (box_status_from)."""
+# -------------------------------------------- INTERNALDATE и скан (сц. 14–17)
+class TestDatesAndFetch(unittest.TestCase):
+    def test_idate_single_digit_day(self):
+        """Сц.15: '1-Dec-2026' (без ведущего нуля) разбирается и приводится к '01-Dec-2026'."""
+        dt = Y.parse_internaldate("1-Dec-2026 00:30:00 +0300")
+        self.assertEqual(dt, datetime(2026, 11, 30, 21, 30, tzinfo=timezone.utc))
+        self.assertEqual(Y.idate_msk_day(dt), "01-Dec-2026")
+        self.assertIn("01-Dec-2026", Y.day_span("30-Nov-2026", "02-Dec-2026"))
 
-    def test_all_deleted_only_when_everything_done(self):
-        self.assertEqual(yr.box_status_from(["DELETED", "DELETED"]), "DELETED")
-        self.assertEqual(yr.box_status_from(["DELETED"]), "DELETED")
+    def test_fetch_uid_after_header(self):
+        """Сц.16: UID приходит ПОСЛЕ заголовка в составном FETCH-ответе."""
+        conn = FakeIMAP({"INBOX": {"5": L(5)}})
+        conn.select("INBOX")
+        conn.uid_after_header = True
+        items, partial = Y.fetch_detail(conn, ["5"])
+        self.assertFalse(partial)
+        self.assertEqual(items[0]["uid"], "5")
+        self.assertEqual(items[0]["mid"], MSGID)
+        self.assertIn("Seen", items[0]["flags"])
 
-    def test_not_deleted_with_pending(self):
-        # удалён один экземпляр, другой не удалён -> PARTIAL, а не DELETED
-        self.assertEqual(yr.box_status_from(["DELETED", "DECLINED"]), "PARTIAL")
-        self.assertEqual(yr.box_status_from(["DELETED", "DELETE_UNKNOWN"]), "PARTIAL")
-        self.assertEqual(yr.box_status_from(["DELETED", "DELETE_FAILED"]), "PARTIAL")
-        self.assertEqual(yr.box_status_from(["DELETED", "DELETE_MARKED"]), "PARTIAL")
+    def test_fetch_empty_is_partial(self):
+        """Сц.14: пустой FETCH не считается достоверным отсутствием."""
+        conn = FakeIMAP({"INBOX": {"5": L(5)}})
+        conn.select("INBOX")
+        i1, p1 = Y.fetch_detail(conn, ["5"])
+        self.assertTrue(i1 and not p1)
+        conn2 = FakeIMAP({"INBOX": {"5": L(5)}}, fetch_fail=99)
+        conn2.select("INBOX")
+        i3, p3 = Y.fetch_detail(conn2, ["5"])
+        self.assertTrue(p3 and not i3)
 
-    def test_incomplete_even_after_deletes(self):
-        # удалено, но есть непроверенные папки -> SEARCH_INCOMPLETE (не DELETED)
-        self.assertEqual(yr.box_status_from(["DELETED"], incomplete=True),
-                         "SEARCH_INCOMPLETE")
-        self.assertEqual(yr.box_status_from([], incomplete=True), "SEARCH_INCOMPLETE")
-
-    def test_delete_marked(self):
-        self.assertEqual(yr.box_status_from(["DELETE_MARKED"]), "DELETE_MARKED")
-        self.assertEqual(yr.box_status_from(["FOUND", "DELETE_MARKED"]), "DELETE_MARKED")
-
-    def test_priorities(self):
-        self.assertEqual(yr.box_status_from(["DELETE_UNKNOWN"]), "DELETE_UNKNOWN")
-        self.assertEqual(yr.box_status_from(["DELETE_FAILED"]), "DELETE_FAILED")
-        self.assertEqual(yr.box_status_from(["DECLINED"]), "DECLINED")
-        self.assertEqual(yr.box_status_from(["SEARCH_FAILED"]), "SEARCH_FAILED")
-        self.assertEqual(yr.box_status_from(["FOUND"]), "FOUND")
-        self.assertEqual(yr.box_status_from([]), "FOUND")
+    def test_same_subject_other_message(self):
+        """Сц.17: другое письмо с той же темой не попадает в результат."""
+        box = {"1": L(1, msgid="<other@mail.ru>"), "2": L(2, msgid=MSGID)}
+        conn = FakeIMAP({"INBOX": box})
+        hits, complete, uv, err = Y.search_folder_instances(
+            conn, "INBOX", MSGID, "01-Dec-2026", "02-Dec-2026", "Тестовое письмо")
+        self.assertTrue(complete)
+        self.assertEqual([h["uid"] for h in hits], ["2"])
 
 
-class TestSearch(unittest.TestCase):
-    """Поиск экземпляров: методы 1-3, честная полнота, SELECT по контракту imaplib."""
+class TestSearchFolder(unittest.TestCase):
+    def test_search_error_falls_to_scan(self):
+        """Сц.8: SEARCH отказывает — FETCH-скан находит письмо."""
+        conn = FakeIMAP({"INBOX": {"7": L(7)}},
+                        errors={"SEARCH": imaplib.IMAP4.error("NO SEARCH failed")})
+        hits, complete, uv, err = Y.search_folder_instances(
+            conn, "INBOX", MSGID, "01-Dec-2026", "02-Dec-2026", "Тестовое письмо")
+        self.assertTrue(complete)
+        self.assertEqual([h["uid"] for h in hits], ["7"])
 
-    MSG = "12345@mail.ru"
-    SINCE = "21-Dec-2026"
-    BEFORE = "22-Dec-2026"
-    HDR_OK = (b"Message-ID: <12345@mail.ru>\r\nSubject: Test\r\n"
-              b"From: Sender <s@x.com>\r\n\r\n")
-    HDR_OTHER = (b"Message-ID: <other@x.ru>\r\nSubject: Test\r\n"
-                 b"From: Sender <s@x.com>\r\n\r\n")
+    def test_scan_max_stop_is_incomplete(self):
+        conn = FakeIMAP({"INBOX": {str(i): L(i, msgid="<n@mail.ru>") for i in range(1, 11)}})
+        with mock.patch.object(Y, "SCAN_MAX", 5):
+            hits, complete, uv, err = Y.search_folder_instances(
+                conn, "INBOX", MSGID, "01-Dec-2026", "02-Dec-2026", "Тестовое письмо")
+        self.assertFalse(complete)
+        self.assertIn("лимит скана", err)
 
-    def test_select_real_contract(self):
-        # SELECT -> ('OK', [b'35']): EXISTS в результате select; UIDVALIDITY —
-        # через response('UIDVALIDITY'); отсутствие UIDVALIDITY -> uv=None
-        conn = FakeConn(sel_seq(exists=b"35", uv=b"555"))
-        cand, err, uv, ex = yr.select_folder(conn, "INBOX", readonly=True)
-        self.assertEqual(cand, "INBOX")
-        self.assertEqual(err, "")
-        self.assertEqual(uv, 555)
-        self.assertEqual(ex, 35)
-        self.assertEqual(conn.selects, [("INBOX", True)])
-        conn2 = FakeConn(sel_ok_no_uv())
-        cand, err, uv, ex = yr.select_folder(conn2, "INBOX", readonly=True)
-        self.assertIsNone(uv)
-        self.assertEqual(cand, "INBOX")
-        conn3 = FakeConn([("select", None, imaplib.IMAP4.error("bad folder"))])
-        cand, err, uv, ex = yr.select_folder(conn3, "Нет", readonly=True)
-        self.assertIsNone(cand)
-        self.assertTrue(err)
+    def test_budget_deadline(self):
+        conn = FakeIMAP({"INBOX": {str(i): L(i, msgid="<n@mail.ru>") for i in range(1, 30)}})
+        deadline = time.time() - 1   # бюджет уже исчерпан
+        hits, complete, uv, err = Y.search_folder_instances(
+            conn, "INBOX", MSGID, "01-Dec-2026", "02-Dec-2026", "Тестовое письмо",
+            deadline=deadline)
+        self.assertFalse(complete)
+        self.assertIn("бюджет", err)
 
-    def test_select_closing_removed(self):
-        # в select_folder не должно быть conn.close() (это разрушает EXAMINE-папку)
-        src = open(yr.__file__, encoding="utf-8").read()
-        self.assertNotIn(".close()", src)
-
-    def test_method1_no_fallback_to_method2(self):
-        # метод 1 нашёл точный Message-ID -> метод 2 не запускается
-        seq = sel_seq()
-        seq.append(("uid:SEARCH:CHARSET", None, search_ok(b"10 11")))
-        meta10 = (b"* 1 FETCH (UID 10 FLAGS () INTERNALDATE "
-                  b'"21-Dec-2026 14:59:49 +0300" '
-                  b"BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)] {%d}\r\n"
-                  % len(self.HDR_OK))
-        meta11 = (b"* 2 FETCH (UID 11 FLAGS () INTERNALDATE "
-                  b'"21-Dec-2026 14:59:49 +0300" '
-                  b"BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)] {%d}\r\n"
-                  % len(self.HDR_OTHER))
-        seq.append(("uid:FETCH:10,11|", None,
-                    ("OK", [(meta10, self.HDR_OK), (meta11, self.HDR_OTHER)])))
-        conn = FakeConn(seq)
-        box = {}
-        hits, verified, method, err = yr.search_folder_instances(
-            conn, box, "INBOX", self.MSG, self.SINCE, self.BEFORE, "Test")
-        self.assertTrue(verified)
-        self.assertEqual(method, "SUBJECT")
-        self.assertEqual([h[0] for h in hits], [b"10"])
-        # контекст ящика обновлён после SELECT
-        self.assertEqual(box["folder"], "INBOX")
-        self.assertEqual(box["uidvalidity"], 555)
-        self.assertEqual(box["readonly"], True)
-        self.assertEqual(len(conn.calls), 4)   # select, response, SEARCH, FETCH
-        self.assertNotIn("close", [c[0] for c in conn.calls])
-
-    def test_subject_other_then_date_finds(self):
-        # поиск по теме вернул кандидатов без точного совпадения Message-ID:
-        # ОБЯЗАТЕЛЬНЫЙ переход к поиску по дате
-        seq = sel_seq()
-        seq.append(("uid:SEARCH:CHARSET", None, search_ok(b"10")))
-        meta10 = (b"* 1 FETCH (UID 10 FLAGS () INTERNALDATE "
-                  b"\"21-Dec-2026 14:59:49 +0300\" "
-                  b"BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)] {23}\r\nMessage-ID: <other@x.ru>\r\n\r\n")
-        seq.append(("uid:FETCH:10|", None, fetch_data(meta10, self.HDR_OTHER)))
-        seq.append(("uid:SEARCH:None", None, search_ok(b"11")))
-        meta11 = (b"* 1 FETCH (UID 11 FLAGS () INTERNALDATE "
-                  b"\"21-Dec-2026 14:59:49 +0300\" "
-                  b"BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)] {19}\r\nMessage-ID: <12345@mail.ru>\r\n\r\n")
-        seq.append(("uid:FETCH:11|", None, fetch_data(meta11, self.HDR_OK)))
-        conn = FakeConn(seq)
-        hits, verified, method, err = yr.search_folder_instances(
-            conn, {}, "INBOX", self.MSG, self.SINCE, self.BEFORE, "Test")
-        self.assertTrue(verified)
-        self.assertEqual(method, "DATE")
-        self.assertEqual([h[0] for h in hits], [b"11"])
-
-    def test_method2_empty_verified_notfound(self):
-        seq = sel_seq()
-        seq.append(("uid:SEARCH:None", None, search_ok(b"")))
-        conn = FakeConn(seq)
-        hits, verified, method, err = yr.search_folder_instances(
-            conn, {}, "INBOX", self.MSG, self.SINCE, self.BEFORE, "Test")
-        self.assertTrue(verified)
+    def test_select_error_not_counted_checked(self):
+        """Сц.9: SELECT/EXAMINE не удался — папка НЕ считается проверенной."""
+        conn = FakeIMAP({"INBOX": {"7": L(7)}},
+                        errors={"SELECT": imaplib.IMAP4.error("NO mailbox locked")})
+        hits, complete, uv, err = Y.search_folder_instances(
+            conn, "INBOX", MSGID, "01-Dec-2026", "02-Dec-2026", "Тестовое письмо")
+        self.assertFalse(complete)
         self.assertEqual(hits, [])
-        self.assertEqual(err, "")
+        self.assertIn("SELECT", err)
 
-    def test_subject_candidates_conflict_with_empty_date(self):
-        # противоречие результатов SEARCH (тема нашла кандидатов, дата — пусто)
-        # недоверяемо: идём к резервному скану, а не возвращаем verified
-        seq = sel_seq(exists=b"1")
-        seq.append(("uid:SEARCH:CHARSET", None, search_ok(b"10")))
-        meta10 = (b"* 1 FETCH (UID 10 FLAGS () INTERNALDATE "
-                  b"\"21-Dec-2026 14:59:49 +0300\" "
-                  b"BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)] {23}\r\nMessage-ID: <other@x.ru>\r\n\r\n")
-        seq.append(("uid:FETCH:10|", None, fetch_data(meta10, self.HDR_OTHER)))
-        seq.append(("uid:SEARCH:None", None, search_ok(b"")))
-        seq.append(("fetch:1:1:", None,
-                    fetch_data(OTHER_META, self.HDR_OTHER)))
-        conn = FakeConn(seq)
-        hits, verified, method, err = yr.search_folder_instances(
-            conn, {}, "INBOX", self.MSG, self.SINCE, self.BEFORE, "Test")
-        # полный скан (1 письмо) честно подтверждает отсутствие: verified
-        self.assertTrue(verified)
-        self.assertEqual(method, "SCAN")
-        self.assertEqual(hits, [])
+    def test_utf8_subject_literal_method1(self):
+        """Метод 1: SUBJECT через литерал UTF-8 (кириллица) находит письмо."""
+        conn = FakeIMAP({"INBOX": {"3": L(3, subject="Прилёт счёта #123")}})
+        conn.select("INBOX")
+        uids, err = Y.search_candidates(conn, "01-Dec-2026", "02-Dec-2026", "счёта")
+        self.assertEqual(uids, [b'3'])
 
-    def test_fetch_bytes_and_tuple_responses(self):
-        # FETCH возвращает смесь bytes и tuple, а также литералы {N}\r\n в meta
-        seq = sel_seq()
-        seq.append(("uid:SEARCH:CHARSET", None, search_ok(b"10")))
-        meta = (b"* 1 FETCH (UID 10 FLAGS () INTERNALDATE "
-                b'"21-Dec-2026 14:59:49 +0300" '
-                b"BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)] {%d}\r\n"
-                % len(self.HDR_OK))
-        seq.append(("uid:FETCH:10|", None,
-                    ("OK", [(meta, self.HDR_OK), b"* 99 EXPUNGE"])))   # мусорный untagged в данных FETCH
-        conn = FakeConn(seq)
-        hits, verified, method, err = yr.search_folder_instances(
-            conn, {}, "INBOX", self.MSG, self.SINCE, self.BEFORE, "Test")
-        self.assertTrue(verified)
-        self.assertEqual([h[0] for h in hits], [b"10"])
 
-    def test_fetch_batch_error_partial(self):
-        # ошибка в середине FETCH-партии: сначала успешные кандидаты, потом сбой;
-        # ответ неполный -> не verified, переход к методу 2
-        seq = sel_seq()
-        seq.append(("uid:SEARCH:CHARSET", None, search_ok(b"10,11")))
-        meta10 = (b"* 1 FETCH (UID 10 FLAGS () INTERNALDATE "
-                  b"\"21-Dec-2026 14:59:49 +0300\" "
-                  b"BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)] {23}\r\nMessage-ID: <other@x.ru>\r\n\r\n")
-        seq.append(("uid:FETCH:10,11|", None, fetch_data(meta10, self.HDR_OTHER)))
-        conn = FakeConn(seq)
-        hits, verified, method, err = yr.search_folder_instances(
-            conn, {}, "INBOX", self.MSG, self.SINCE, self.BEFORE, "Test")
-        self.assertFalse(verified)
-        self.assertEqual(method, "SCAN")
+# ------------------------------------------------------------ удаление (сц. 12–19)
+def mk_card(idate="01-Dec-2026 12:30:00 +0300", msgid=MSGID):
+    return {"msgid": msgid, "sender_email": "spam@example.com",
+            "subject": "Тестовое письмо", "idate": Y.parse_internaldate(idate)}
 
-    def test_fallback_scan_finds(self):
-        # резервный FETCH-скан находит нужный Message-ID без SEARCH
-        seq = [("fetch:1:1:", None,
-                fetch_data(MIDONLY_META, self.HDR_OK))]
-        conn = FakeConn(seq)
-        hits, done, scanned = yr.fallback_scan(conn, 1, self.MSG, self.SINCE,
-                                               self.BEFORE)
-        self.assertEqual([h[0] for h in hits], [b"10"])
-        self.assertTrue(done)
-        self.assertEqual(scanned, 1)
 
-    def test_fallback_scan_two_days(self):
-        # диапазон из двух дней (соседний день письма) полностью проверяется;
-        # письма другого дня пропускаются по Message-ID, попадания — по обоим дням
-        m22 = (b"* 1 FETCH (UID 19 INTERNALDATE "
-               b"\"22-Dec-2026 10:00:00 +0300\" "
-               b"BODY[HEADER.FIELDS (MESSAGE-ID)] {19}\r\n")
-        m21 = (b"* 1 FETCH (UID 21 INTERNALDATE "
-               b'"21-Dec-2026 10:00:00 +0300" '
-               b"BODY[HEADER.FIELDS (MESSAGE-ID)] {19}\r\n")
-        items = [(OTHER_META, self.HDR_OTHER),
-                 (m22, self.HDR_OK),
-                 (m21, self.HDR_OTHER)]
-        seq = [("fetch:1:3:", None, ("OK", items))]
-        conn = FakeConn(seq)
-        hits, done, scanned = yr.fallback_scan(conn, 3, self.MSG, self.SINCE,
-                                               "23-Dec-2026")
-        self.assertEqual([h[0] for h in hits], [b"19"])   # экземпляр во второй день
-        self.assertTrue(done)
-        self.assertEqual(scanned, 3)
-
-    def test_fallback_scan_limit_with_hit(self):
-        # найден один экземпляр, но достигнут лимит: не объявлять скан завершённым
-        items = []
-        for uid in range(6, 11):
-            meta = (b"* 1 FETCH (UID %d INTERNALDATE "
-                    b"\"21-Dec-2026 14:59:49 +0300\" " % uid +
-                    b"BODY[HEADER.FIELDS (MESSAGE-ID)] {18}\r\nMessage-ID: <5@mail.ru>\r\n\r\n")
-            if uid == 10:
-                meta = (b"* 1 FETCH (UID 10 INTERNALDATE "
-                        b"\"21-Dec-2026 14:59:49 +0300\" "
-                        b"BODY[HEADER.FIELDS (MESSAGE-ID)] {19}\r\nMessage-ID: <12345@mail.ru>\r\n\r\n")
-            items.append((meta, b"Message-ID: <5@mail.ru>\r\n\r\n"
-                          if uid != 10 else b"Message-ID: <12345@mail.ru>\r\n\r\n"))
-        seq = [("fetch:1:10:", None, ("OK", items))]
-        conn = FakeConn(seq)
-        with patch.object(yr, "SCAN_MAX", 3):
-            hits, done, scanned = yr.fallback_scan(conn, 10, self.MSG,
-                                                   self.SINCE, self.BEFORE)
-        self.assertEqual(len(hits), 1)   # экземпляр найден...
-        self.assertFalse(done)           # ...но охват неполный
-        self.assertGreaterEqual(scanned, 3)
-
-    def test_fallback_scan_concurrent_expunge_dedup(self):
-        # конкурентные удаления смещают seq: дубли UID в партиях дедупятся,
-        # а не считаются повторными попаданиями
-        meta = (b"* 1 FETCH (UID 10 INTERNALDATE "
-                b"\"21-Dec-2026 14:59:49 +0300\" "
-                b"BODY[HEADER.FIELDS (MESSAGE-ID)] {19}\r\nMessage-ID: <12345@mail.ru>\r\n\r\n")
-        item = (meta, self.HDR_OK)
-        seq = [("fetch:501:1000:", None, ("OK", [item, item])),
-               ("fetch:1:500:", None, ("OK", [item, item]))]
-        conn = FakeConn(seq)
-        hits, done, scanned = yr.fallback_scan(conn, 1000, self.MSG, self.SINCE,
-                                               self.BEFORE)
-        self.assertEqual(len(hits), 1)   # один и тот же UID не считается дважды
-        self.assertTrue(done)
-        self.assertEqual(scanned, 1)
-
-    def test_same_uid_two_folders_different_messages(self):
-        # одно и то же число UID в разных папках — это разные письма:
-        # контекст папки (box) обновляется после каждого SELECT
-        seq1 = sel_seq() + [
-            ("uid:SEARCH:CHARSET", None, search_ok(b"10")),
-            ("uid:FETCH:10|", None, fetch_data(MIDONLY_META, self.HDR_OK)),
-        ]
-        seq2 = sel_seq(exists=b"1") + [
-            ("uid:SEARCH:CHARSET", None, search_ok(b"10")),
-            ("uid:FETCH:10|", None, fetch_data(OTHER_META, self.HDR_OTHER)),
-            ("uid:SEARCH:None", None, search_ok(b"")),
-            ("fetch:1:1:", None, fetch_data(OTHER_META, self.HDR_OTHER)),
-        ]
-        conn1, conn2 = FakeConn(seq1), FakeConn(seq2)
-        box = {}
-        h1, v1, _m, _e = yr.search_folder_instances(
-            conn1, box, "INBOX", self.MSG, self.SINCE, self.BEFORE, "Test")
-        h2, v2, _m, _e = yr.search_folder_instances(
-            conn2, box, "Trash", self.MSG, self.SINCE, self.BEFORE, "Test")
-        self.assertTrue(v1 and v2)
-        self.assertEqual([h[0] for h in h1], [b"10"])   # в INBOX это нужное письмо
-        self.assertEqual(h2, [])                        # в Trash тот же UID — другое письмо
-        self.assertEqual(box["folder"], "Trash")       # контекст — последняя открытая папка
-        # перед удалением delete_instance открывает папку экземпляра, а не последнюю найденную
-        conn3 = FakeConn(sel_seq() + [
-            ("uid:FETCH:10|(UID)", None, ("OK", [b""])),
-            ("uid:FETCH:10|", None, fetch_data(MIDONLY_META, self.HDR_OK)),
-            ("uid:STORE:", None, ("OK", [b""])),
-            ("uid:EXPUNGE:", None, ("OK", [b""])),
-        ])
-        box3 = {"conn": conn3, "folder": "Trash", "uidvalidity": 555}
-        st, reason = yr.delete_instance(
-            box3, "INBOX", b"10",
-            {"msgid": self.MSG, "sender_email": "s@x.com", "subject": "Test"},
-            want_uv=555)
+class TestDeleteInstance(unittest.TestCase):
+    def test_deleted(self):
+        conn = FakeIMAP({"INBOX": {"5": L(5)}})
+        st, r = Y.delete_instance(conn, "INBOX", "5", 1712345678, mk_card(), False)
         self.assertEqual(st, "DELETED")
-        self.assertEqual(conn3.selects[-1], ("INBOX", False))
+        self.assertNotIn("5", conn.folders["INBOX"])
 
-
-class TestDelete(unittest.TestCase):
-    """Удаление: контекст папки, UIDVALIDITY, точная сверка, dry-run."""
-
-    MSG = "12345@mail.ru"
-    HDR_OK = (b"Message-ID: <12345@mail.ru>\r\nSubject: Test\r\n"
-              b"From: Sender <s@x.com>\r\n\r\n")
-    CARD = {"msgid": "12345@mail.ru", "sender_email": "s@x.com", "subject": "Test"}
-    HDR_META = (b"* 1 FETCH (UID 10 FLAGS () INTERNALDATE "
-                b"\"21-Dec-2026 14:59:49 +0300\" "
-                b"BODY[HEADER.FIELDS (MESSAGE-ID SUBJECT FROM DATE)] {61}\r\n")
-
-    def _conn(self, extra=()):
-        return FakeConn(list(sel_seq()) + [
-            ("uid:FETCH:10|", None, fetch_data(self.HDR_META, self.HDR_OK)),
-            ("uid:FETCH:10|(UID)", None, ("OK", [b""])),
-            ("uid:STORE:", None, ("OK", [b""])),
-            ("uid:EXPUNGE:", None, ("OK", [b""])),
-        ] + list(extra))
-
-    def _box(self, conn, dry_run=False):
-        return {"conn": conn, "email": "u@x", "folder": "INBOX",
-                "uidvalidity": 555, "readonly": True, "dry_run": dry_run}
-
-    def test_dry_run_no_state_changing_calls(self):
-        # --dry-run: SELECT разрешён (readonly), STORE/EXPUNGE/CLOSE — нет;
-        # dry-run имеет приоритет над --yes
-        conn = FakeConn(sel_seq())
-        box = self._box(conn, dry_run=True)
-        st, reason = yr.delete_instance(box, "INBOX", b"10", dict(self.CARD, idate=None))
-        self.assertEqual(st, "DRY_RUN")
-        self.assertEqual(conn.selects, [("INBOX", False)])   # EXAMINE-режим по умолчанию? нет: delete пишет — но до dry-run мы выходим
-        actions = [c[0].split(":")[0] for c in conn.calls]
-        for forbidden in ("store", "expunge", "close"):
-            self.assertNotIn(forbidden, actions)
-
-    def test_no_uidplus_refused(self):
-        conn = FakeConn(sel_seq(), capabilities=(b"IMAP4REV1",))
-        st, reason = yr.delete_instance(self._box(conn), "INBOX", b"10", dict(self.CARD))
-        self.assertEqual(st, "DELETE_FAILED")
-        self.assertIn("UIDPLUS", reason)
-
-    def test_missing_uidvalidity_forbidden(self):
-        # UIDVALIDITY недоступен -> удаление ЗАПРЕЩЕНО
-        conn = FakeConn(sel_ok_no_uv())
-        st, reason = yr.delete_instance(self._box(conn), "INBOX", b"10", dict(self.CARD))
-        self.assertEqual(st, "DELETE_FAILED")
-        self.assertIn("UIDVALIDITY", reason)
-        actions = [c[0] for c in conn.calls]
-        self.assertNotIn("store", actions)
-
-    def test_uidvalidity_changed_retry(self):
-        # UIDVALIDITY изменился с момента поиска (want_uv) -> повторный поиск
-        conn = FakeConn([("select", None, ("OK", [b"35"])),
-                         ("response:UIDVALIDITY", None, ("UIDVALIDITY", [b"999"]))])
-        st, reason = yr.delete_instance(self._box(conn), "INBOX", b"10", dict(self.CARD),
-                                        want_uv=555)
+    def test_uidvalidity_changed(self):
+        """Сц.12: UIDVALIDITY изменился — старый UID запрещён, нужен повторный поиск."""
+        conn = FakeIMAP({"INBOX": {"5": L(5)}}, reselect_uv=999)
+        st, r = Y.delete_instance(conn, "INBOX", "5", 1712345678, mk_card(), False)
         self.assertEqual(st, "RETRY_SEARCH")
+        self.assertIn("UIDVALIDITY", r)
+        self.assertNotIn(("INBOX", "5"), conn.expunged)
 
-    def test_message_id_mismatch(self):
-        hdr = b"Message-ID: <wrong@x.ru>\r\nSubject: Test\r\nFrom: Sender <s@x.com>\r\n\r\n"
-        conn = FakeConn(sel_seq() + [
-            ("uid:FETCH:10|", None, fetch_data(self.HDR_META, hdr)),
-        ])
-        st, reason = yr.delete_instance(self._box(conn), "INBOX", b"10", dict(self.CARD))
+    def test_no_uidvalidity(self):
+        """Сц.13: UIDVALIDITY недоступен — удаление запрещено."""
+        conn = FakeIMAP({"INBOX": {"5": L(5)}}, uv_given=False)
+        st, r = Y.delete_instance(conn, "INBOX", "5", None, mk_card(), False)
         self.assertEqual(st, "DELETE_FAILED")
-        self.assertIn("ЗАПРЕЩЕНО", reason)
+        self.assertIn("UIDVALIDITY", r)
 
-    def test_sender_exact_match(self):
-        # отправитель сравнивается как точный разобранный адрес (parseaddr):
-        # подстрока адреса не должна считаться совпадением
-        hdr = (b"Message-ID: <12345@mail.ru>\r\nSubject: Test\r\n"
-               b"From: Sneaky <s@x.com.evil>\r\n\r\n")
-        conn = FakeConn(sel_seq() + [
-            ("uid:FETCH:10|", None, fetch_data(self.HDR_META, hdr)),
-        ])
-        st, reason = yr.delete_instance(self._box(conn), "INBOX", b"10", dict(self.CARD))
-        self.assertEqual(st, "DELETE_FAILED")
-        self.assertIn("отправитель", reason)
+    def test_dry_run_with_yes(self):
+        """Сц.18: --dry-run вместе с --yes — ничего не меняется."""
+        conn = FakeIMAP({"INBOX": {"5": L(5)}})
+        st, r = Y.delete_instance(conn, "INBOX", "5", 1712345678, mk_card(), True)
+        self.assertEqual(st, "DRY_RUN")
+        self.assertEqual(conn.expunged, [])
+        self.assertEqual(conn.stored, [])
 
-    def test_expunge_network_error_unknown(self):
-        conn = FakeConn(sel_seq() + [
-            ("uid:FETCH:10|", None, fetch_data(self.HDR_META, self.HDR_OK)),
-            ("uid:STORE:", None, ("OK", [b""])),
-            ("uid:EXPUNGE:", None, ("OK", [b""])),
-            ("uid:FETCH:10|(UID)", None, ("OK", [b"*"]),),
-        ])
-        # последний FETCH вернул один элемент -> письмо ещё в папке
-        st, reason = yr.delete_instance(self._box(conn), "INBOX", b"10", dict(self.CARD))
-        self.assertEqual(st, "DELETE_FAILED")
-        self.assertIn("всё ещё в папке", reason)
-
-    def test_ok_path(self):
-        conn = self._conn()
-        st, reason = yr.delete_instance(self._box(conn), "INBOX", b"10", dict(self.CARD))
+    def test_other_deleted_letters_untouched(self):
+        """Сц.19: чужие письма с флагом \\Deleted не выталкиваются."""
+        conn = FakeIMAP({"INBOX": {"5": L(5), "6": L(6, flags=r"\\Deleted")}})
+        st, r = Y.delete_instance(conn, "INBOX", "5", 1712345678, mk_card(), False)
         self.assertEqual(st, "DELETED")
-        verbs = [c[0].split(":")[1] for c in conn.calls if c[0].startswith("uid:")]
-        self.assertIn("STORE", verbs)
-        self.assertIn("EXPUNGE", verbs)
+        self.assertEqual(conn.expunged, [("INBOX", "5")])
+        self.assertIn("6", conn.folders["INBOX"])
 
-    def test_delete_from_trash(self):
-        # удаление открывает папку Trash (контекст переключается)
-        conn = self._conn()
-        st, _r = yr.delete_instance(self._box(conn), "Trash", b"10", dict(self.CARD))
-        self.assertEqual(st, "DELETED")
-        self.assertEqual(conn.selects[-1], ("Trash", False))
-        self.assertEqual(conn.selects[0], ("Trash", False))
+    def test_no_uidplus_refuses(self):
+        conn = FakeIMAP({"INBOX": {"5": L(5)}}, caps=("IMAP4REV1",))
+        st, r = Y.delete_instance(conn, "INBOX", "5", 1712345678, mk_card(), False)
+        self.assertEqual(st, "DELETE_FAILED")
+        self.assertIn("UIDPLUS", r)
 
-    def test_delete_marked(self):
-        # STORE выполнен, UID EXPUNGE отклонён: DELETE_MARKED (не DELETE_FAILED)
-        conn = FakeConn(sel_seq() + [
-            ("uid:FETCH:10|", None, fetch_data(self.HDR_META, self.HDR_OK)),
-            ("uid:STORE:", None, ("OK", [b""])),
-            ("uid:EXPUNGE:", None, ("NO", [b"OVERQUOTA"])),
-        ])
-        st, reason = yr.delete_instance(self._box(conn), "INBOX", b"10", dict(self.CARD))
-        self.assertEqual(st, "DELETE_MARKED")
-        verbs = [c[0].split(":")[1] for c in conn.calls if c[0].startswith("uid:")]
-        # повторный STORE/EXPUNGE вслепую не выполняется: EXPUNGE один раз
-        self.assertEqual(verbs.count("EXPUNGE"), 1)
+    def test_mid_mismatch_refuses(self):
+        conn = FakeIMAP({"INBOX": {"5": L(5, msgid="<other@mail.ru>")}})
+        st, r = Y.delete_instance(conn, "INBOX", "5", 1712345678, mk_card(), False)
+        self.assertEqual(st, "DELETE_FAILED")
+        self.assertIn("ЗАПРЕЩЕНО", r)
 
 
-# ---------------------------------------------------------------- main()
-def call_main(argv, dir_page, audit_pages, imap_connect=None, creds=True,
-              env_extra=None):
-    """Сквозной вызов main() с подменой сети и IMAP.
-    dir_page: (status, json) — ответ Directory;
-    audit_pages: (page_send, page_recv, page_stage4) — ответы аудита по типам.
-    env_extra — дополнение к .env (например Y360_RECALL_SKIP_EMAILS).
-    Возвращает (rc, box_stats последнего show_summary)."""
-    import urllib.parse as up
-
-    def fake_http(url, token):
-        path = up.urlparse(url).path
-        q = up.urlparse(url).query
-        if "directory" in path:
-            return dir_page
-        if "includeUids=" in q:
-            return (200, {"events": audit_pages[2], "nextPageToken": None})
-        if "types=mailbox_send&" in q:
-            return (200, {"events": audit_pages[0], "nextPageToken": None})
-        # types=message_receive: и якорь (этап 2), и приёмы (этап 3) — данные одни
-        return (200, {"events": audit_pages[1], "nextPageToken": None})
-
-    captured = {}
-
-    def fake_summary(box_stats, *a, **kw):
-        captured.clear()
-        captured.update(box_stats)
-
-    env = {"Y360_AUDIT_TOKEN": "t", "Y360_ORG": "1"}
-    if creds:
-        env["YANDEX_SERVICE_APP_ID"] = "appid"
-        env["YANDEX_SERVICE_APP_SECRET"] = "appsecret"
-    if env_extra:
-        env.update(env_extra)
-    patchers = [patch.object(yr, "load_env", return_value=env),
-                patch.object(sys, "argv", argv),
-                patch.object(yr, "http_get_json", side_effect=fake_http),
-                patch.object(yr, "service_token", return_value="tok"),
-                patch.object(yr, "imap_connect", side_effect=imap_connect),
-                patch.object(yr, "show_summary", side_effect=fake_summary),
-                patch.object(yr.time, "sleep", return_value=None)]
-    for p in patchers:
-        p.start()
-    try:
-        rc = yr.main()
-    finally:
-        for p in patchers:
-            p.stop()
-    return rc, captured
+# ------------------------------------------------------- process_box (сц. 9–12)
+ANCHOR_DT = datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc)
 
 
-def arg_list(from_addr="ext@out.ru", subject="test", extra=()):
-    # --yes во всех автотестах: интерактивный ввод не моделируем
-    return ["y360_recall.py", "--start", "2026-12-21 14:58", "--end", "2026-12-21 15:00",
-            "--from", from_addr, "--subject", subject, "--yes"] + list(extra)
+class TestProcessBox(unittest.TestCase):
+    def _run(self, rec, fake, yes=True, dry_run=False, ext=False,
+             reconnect=None, input_ans="n"):
+        rec = mkrec(rec["email"], rec["uid"], rec["instances"], **{k: v for k, v in rec.items()
+                      if k not in ("email", "uid", "instances")})
+        def _reconnect(ctx):
+            ctx["conn"] = reconnect
+        with mock.patch.object(Y, "connect_box",
+                               return_value={"conn": fake, "token": "T", "user": rec["email"],
+                                             "env": ENV}), \
+                mock.patch.object(Y, "extended_audit", mock.Mock(side_effect=None)), \
+                mock.patch.object(Y.time, "sleep", lambda s: None), \
+                mock.patch.object(Y, "imap_reconnect", _reconnect), \
+                mock.patch("builtins.input", return_value=input_ans):
+            res = Y.process_box(rec, ORG, TOK, ENV, MSGID, "spam@example.com",
+                                "Тестовое письмо", ANCHOR_DT, yes, dry_run)
+        return rec, res
+
+    def test_found_in_audit_folder_and_deleted(self):
+        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        fake = FakeIMAP({"INBOX": {"5": L(5)}, "Sent": {}})
+        rec, res = self._run(rec, fake)
+        self.assertEqual(res, Y.R_DELETED)
+        self.assertEqual(fake.expunged, [("INBOX", "5")])
+
+    def test_user_declined(self):
+        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        fake = FakeIMAP({"INBOX": {"5": L(5)}})
+        rec, res = self._run(rec, fake, yes=False)
+        self.assertEqual(res, Y.R_DECLINED)
+        self.assertEqual(fake.expunged, [])
+
+    def test_select_error_is_incomplete(self):
+        """Сц.9: ошибка EXAMINE — папка не считается проверенной."""
+        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        fake = FakeIMAP({"INBOX": {"5": L(5)}},
+                        errors={"SELECT": imaplib.IMAP4.error("NO mailbox locked")})
+        rec, res = self._run(rec, fake)
+        self.assertEqual(res, Y.R_INCOMPLETE)
+        self.assertNotIn("INBOX", rec["checked"])
+
+    def test_connection_reset_reconnects_once(self):
+        """Сц.10: обрыв соединения — одно переподключение, затем успех."""
+        bad = FakeIMAP({"INBOX": {"5": L(5)}}, errors={"FETCH": ConnectionResetError()})
+        good = FakeIMAP({"INBOX": {"5": L(5)}})
+        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        rec, res = self._run(rec, bad, reconnect=good)
+        self.assertEqual(res, Y.R_DELETED)
+        self.assertEqual(good.expunged, [("INBOX", "5")])
+
+    def test_budget_exceeded(self):
+        """Сц.11 (часть): превышение бюджета ящика — неполная проверка."""
+        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        fake = FakeIMAP({"INBOX": {"5": L(5)}})
+        with mock.patch.object(Y, "BOX_BUDGET", 0):
+            rec, res = self._run(rec, fake)
+        self.assertEqual(res, Y.R_INCOMPLETE)
+
+    def test_uidvalidity_change_retry_search(self):
+        """Сц.12 (e2e): смена UIDVALIDITY — один повторный поиск, затем удаление."""
+        fake = FakeIMAP({"INBOX": {"5": L(5)}}, reselect_uv=999)
+        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        rec, res = self._run(rec, fake)
+        self.assertEqual(res, Y.R_DELETED)
+        self.assertEqual(fake.expunged, [("INBOX", "5")])
+
+    def test_no_uidvalidity_is_delete_error(self):
+        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        fake = FakeIMAP({"INBOX": {"5": L(5)}}, uv_given=False)
+        rec, res = self._run(rec, fake)
+        self.assertEqual(res, Y.R_DEL_ERR)
+
+    def test_purged_only(self):
+        """Сц.7 (e2e): все экземпляры уже удалены — IMAP не тревожим."""
+        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX", purged=True)]}
+        fake = FakeIMAP({"INBOX": {"5": L(5)}})
+        rec, res = self._run(rec, fake)
+        self.assertEqual(res, Y.R_PURGED)
+        self.assertEqual(fake.expunged, [])
+
+    def test_custom_rule_folder_found(self):
+        """Сц.3 (e2e): письмо в папке 'Заказы' — поиск по аудиту находит её."""
+        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "Заказы")]}
+        fake = FakeIMAP({"INBOX": {}, "Заказы": {"5": L(5)}})
+        rec, res = self._run(rec, fake)
+        self.assertEqual(res, Y.R_DELETED)
+        self.assertEqual(fake.expunged, [("Заказы", "5")])
+
+    def test_two_instances_two_hits(self):
+        """Сц.5 (e2e): оригинал + копия в разных папках — два экземпляра."""
+        rec = {"email": "a@mjr.ru", "uid": "1001",
+               "instances": [instance("M1", "INBOX"), instance("M2", "Заказы")]}
+        fake = FakeIMAP({"INBOX": {"5": L(5)}, "Заказы": {"7": L(7)}})
+        rec, res = self._run(rec, fake)
+        self.assertEqual(res, Y.R_DELETED)
+        self.assertEqual(len(rec["hits"]), 2)
+
+    def test_imap_op_reconnect_once(self):
+        bad = FakeIMAP({"INBOX": {"5": L(5)}}, errors={"FETCH": ConnectionResetError()})
+        good = FakeIMAP({"INBOX": {"5": L(5)}})
+        ctx = {"conn": bad, "user": "a@mjr.ru", "env": ENV}
+        with mock.patch.object(Y, "imap_reconnect", lambda c: c.__setitem__("conn", good)), \
+                mock.patch.object(Y.time, "sleep", lambda s: None):
+            hits, complete, uv, err = Y.imap_op(
+                ctx, Y.search_folder_instances, "INBOX", MSGID,
+                "01-Dec-2026", "02-Dec-2026", "Тестовое письмо", None)
+        self.assertEqual([h["uid"] for h in hits], ["5"])
 
 
-ANCHOR = {"eventType": "message_receive",
-          "date": "2026-12-21T11:59:50Z",
-          "userLogin": "u888@example.com", "userUid": "888",
-          "msgId": "<A@X>", "mid": "M1",
-          "from": "Test <ext@out.ru>", "subject": "test", "uniqId": "a1"}
+# ----------------------------------------- получатели (сц. 1, 2)
+class TestCollectRecipients(unittest.TestCase):
+    def _dmaps(self):
+        dmap, dcanon = {}, {}
+        for u in USERS:
+            dmap[u["email"]] = u["id"]
+            for a in u.get("aliases", []):
+                dmap[a.lower()] = u["id"]
+            dcanon[u["id"]] = u["email"]
+        return dmap, dcanon
+
+    def _run(self, sender_uid, events):
+        captured = []
+        def fake_audit(org, token, params, client_uids=None, client_types=None):
+            captured.append(params)
+            return events
+        dmap, dcanon = self._dmaps()
+        anchor = {"msgId": MSGID, "date": "2026-12-01T09:30:00Z", "from": "spam@example.com"}
+        sends = [e for e in events if e.get("eventType") == "mailbox_send"]
+        groups = {MSGID: sends} if sender_uid else None
+        with mock.patch.object(Y, "audit_query", fake_audit):
+            recs, external, skipped = Y.collect_recipients(
+                ORG, TOK, anchor, groups or {}, MSGID, ANCHOR_DT, "spam@example.com",
+                sender_uid, dmap, dcanon, set(), set())
+        return recs, external, skipped, captured
+
+    def test_external_sender(self):
+        """Сц.1: внешний отправитель — получатели из приёмов по Message-ID."""
+        events = [ev("2026-12-01T09:30:00Z", uid="1001"),
+                  ev("2026-12-01T09:31:00Z", uid=1002),
+                  ev("2026-12-01T09:32:00Z", uid="1001", etype="message_move",
+                     folder="archive")]
+        recs, external, skipped, cap = self._run(None, events)
+        self.assertEqual(set(recs), {"1001", "1002"})   # int 1002 -> строка "1002"
+        self.assertEqual(recs["1001"]["folder"], "Archive")   # учтено перемещение
+        self.assertFalse(cap[0].get("includeUids"))  # без includeUids: получателей ещё нет
+
+    def test_internal_to_cc_bcc(self):
+        """Сц.2: внутренний отправитель — To/CC/Bcc + каталог; Bcc-получатель
+        без события приёма всё равно в списке (INBOX — предположение)."""
+        send = {"eventType": "mailbox_send", "date": "2026-12-01T09:29:58Z",
+                "userUid": 2000, "msgId": MSGID, "mid": "M0",
+                "from": "sender@mjr.ru", "subject": "Тестовое письмо",
+                "to": "a@mjr.ru, ext@gmail.com", "cc": "b@mjr.ru", "bcc": "c@mjr.ru",
+                "uniqId": "s1", "userLogin": "sender"}
+        events = [ev("2026-12-01T09:30:00Z", uid="1001"),
+                  ev("2026-12-01T09:30:05Z", uid="1002")]
+        recs, external, skipped, cap = self._run("2000", events + [send])
+        self.assertEqual(set(recs), {"1001", "1002", "1003"})
+        self.assertEqual(external, ["ext@gmail.com"])
+        self.assertEqual(recs["1003"]["folder_guess"], True)
+        self.assertEqual(set(cap[0]["includeUids"]), {"1001", "1002", "1003"})
+
+    def test_skip_list(self):
+        send = {"eventType": "mailbox_send", "date": "2026-12-01T09:29:58Z",
+                "userUid": 2000, "msgId": MSGID, "mid": "M0",
+                "from": "sender@mjr.ru", "subject": "Тестовое письмо",
+                "to": "a@mjr.ru", "cc": "b@mjr.ru", "bcc": "",
+                "uniqId": "s1", "userLogin": "sender"}
+        events = [ev("2026-12-01T09:30:00Z", uid="1001")]
+        dmap, dcanon = self._dmaps()
+        anchor = {"msgId": MSGID, "date": "2026-12-01T09:30:00Z"}
+        with mock.patch.object(Y, "audit_query", lambda *a, **kw: events):
+            recs, external, skipped = Y.collect_recipients(
+                ORG, TOK, anchor, {MSGID: [send]}, MSGID, ANCHOR_DT, "spam@example.com",
+                "2000", dmap, dcanon, {"b@mjr.ru"}, {"1001"})
+        self.assertEqual(recs, {})
+        self.assertEqual(set(skipped), {"a@mjr.ru", "b@mjr.ru"})
 
 
-class TestMain(unittest.TestCase):
-    """Сквозные тесты main(): нормализация UID, dry-run, изоляция ошибок, SKIP."""
+# ------------------------------------------------------- finish_box и отчёты
+class TestFinishBox(unittest.TestCase):
+    def test_merge_priority_deleted_over_declined(self):
+        rec = mkrec("a@mjr.ru", "1001", [instance(), instance()])
+        rec["hits"] = [{"res": Y.R_DECLINED}, {"res": Y.R_DELETED}]
+        self.assertEqual(Y.finish_box(rec), Y.R_DELETED)
 
-    def test_external_sender_uid_string(self):
-        # P0-баг v2.4: внешний отправитель, аудит userUid="888" (string),
-        # каталог id=888 (int) — v2.4 возвращала 0 получателей
-        dir_page = (200, {"items": [{"id": 888, "email": "u888@example.com"}],
-                          "total": 1})
-        audit_pages = ([], [ANCHOR], [ANCHOR])
-        rc, stats = call_main(arg_list(), dir_page, audit_pages, creds=False)
-        self.assertEqual(rc, 0)
-        # получатель найден (не «Получателей письма в аудите не найдено»)
-        self.assertEqual(stats, {"u888@example.com": "SEARCH_FAILED"})
+    def test_not_found_after_full_check(self):
+        rec = mkrec("a@mjr.ru", "1001", [instance()])
+        rec["folders"] = [("INBOX", False)]
+        self.assertEqual(Y.finish_box(rec), Y.R_NOT_FOUND)
 
-    def test_skip_alias_by_uid(self):
-        # исключённый ящик получил письмо на алиас: SKIP по uid не даёт обработать
-        dir_page = (200, {"items": [{"id": 77, "email": "main@example.com",
-                                     "aliases": ["alias@example.com"]}],
-                          "total": 1})
-        ev = dict(ANCHOR, userUid="77", userLogin="alias@example.com")
-        audit_pages = ([], [ev], [ev])
-        rc, stats = call_main(arg_list(), dir_page, audit_pages, creds=False,
-                              env_extra={yr.ENV_SKIP: "main@example.com"})
-        self.assertEqual(rc, 0)
-        # SKIP срабатывает на этапе приёмов: до show_summary дело не доходит
-        self.assertEqual(stats, {})
+    def test_search_error_not_notfound(self):
+        """Ошибки поиска НЕ превращаются в «не найдено»."""
+        rec = mkrec("a@mjr.ru", "1001", [instance()])
+        rec["incomplete"].add(("INBOX", "SEARCH: Backend error"))
+        self.assertEqual(Y.finish_box(rec), Y.R_INCOMPLETE)
 
-    def test_dry_run_no_destructive_calls(self):
-        # --dry-run (и с --yes): STORE/EXPUNGE/CLOSE не вызываются вообще
-        # якорный Message-ID из аудита — как в ящике, иначе честная сверка пропустит письмо
-        HDR_A = b"Message-ID: <A@X>\r\nSubject: Test\r\n\r\n"
-        dir_page = (200, {"items": [{"id": 42, "email": "user42@example.com"}],
-                          "total": 1})
-        ev = dict(ANCHOR, userUid="42", userLogin="user42@example.com")
-        audit_pages = ([], [ev], [ev])
-        conn = FakeConn([
-            ("list", None, ("OK", [b'INBOX\r\n'])),
-            ("select", None, ("OK", [b"35"])),
-            ("response:UIDVALIDITY", None, ("UIDVALIDITY", [b"555"])),
-            ("uid:SEARCH:CHARSET", None, search_ok(b"10")),
-            ("uid:FETCH:10|", None, fetch_data(HDR_META, HDR_A)),
-            # повторное открытие папки экземпляра перед полным FETCH (v2.4.1)
-            ("select", None, ("OK", [b"35"])),
-            ("response:UIDVALIDITY", None, ("UIDVALIDITY", [b"555"])),
-            ("uid:FETCH:10|", None, fetch_data(HDR_META, HDR_A)),
-        ])
-        rc, stats = call_main(arg_list(extra=["--yes", "--dry-run"]),
-                              dir_page, audit_pages, imap_connect=lambda *a: conn)
-        self.assertEqual(rc, 0)
-        self.assertEqual(stats, {"user42@example.com": "FOUND"})
-        actions = [c[0].split(":")[0] for c in conn.calls]
-        for forbidden in ("store", "expunge", "close"):
-            self.assertNotIn(forbidden, actions)
+    def test_imap_error(self):
+        rec = mkrec("a@mjr.ru", "1001", [instance()])
+        rec["imap_err"] = "EOF"
+        self.assertEqual(Y.finish_box(rec), Y.R_IMAP_ERR)
 
-    def test_error_isolation(self):
-        # сбой входа в первый ящик не блокирует второй
-        dir_page = (200, {"items": [
-            {"id": 1, "email": "b1@example.com"},
-            {"id": 2, "email": "b2@example.com"}], "total": 2})
-        ev1 = dict(ANCHOR, userUid="1", userLogin="b1@example.com")
-        ev2 = dict(ANCHOR, userUid="2", userLogin="b2@example.com",
-                   date="2026-12-21T11:59:55Z", uniqId="a2", mid="M2")
-        audit_pages = ([], [ev1, ev2], [ev1, ev2])
-        conn2 = FakeConn([
-            ("list", None, ("OK", [b'INBOX\r\n'])),
-            ("select", None, ("OK", [b"35"])),
-            ("response:UIDVALIDITY", None, ("UIDVALIDITY", [b"555"])),
-            ("uid:SEARCH:CHARSET", None, search_ok(b"")),
-            ("uid:SEARCH:None", None, search_ok(b"")),
-        ])
+    def test_unknown_delete_result(self):
+        rec = mkrec("a@mjr.ru", "1001", [instance()])
+        rec["hits"] = [{"res": Y.R_DEL_UNKNOWN}]
+        self.assertEqual(Y.finish_box(rec), Y.R_DEL_UNKNOWN)
 
-        def connect(user, tok):
-            if user.startswith("b1"):
-                raise ConnectionError("session refused")
-            return conn2
 
-        rc, stats = call_main(arg_list(), dir_page, audit_pages,
-                              imap_connect=connect)
-        self.assertEqual(rc, 0)
-        self.assertEqual(stats, {"b1@example.com": "SEARCH_FAILED",
-                                 "b2@example.com": "NOT_FOUND"})
+class TestMainFlow(unittest.TestCase):
+    def test_error_produces_partial_report_and_exit_1(self):
+        """Сц.21: необработанная ошибка — ненулевой exit code и промежуточный отчёт."""
+        dmap, dcanon = TestCollectRecipients._dmaps(self)
+        recs = {"1001": mkrec("a@mjr.ru", "1001", [instance()])}
+        with mock.patch.dict("os.environ", {"Y360_AUDIT_TOKEN": TOK}, clear=False), \
+                mock.patch.object(Y, "directory_map", return_value=(dmap, dcanon)), \
+                mock.patch.object(Y, "find_anchor",
+                                  return_value=({"msgId": MSGID, "date": "2026-12-01T09:30:00Z",
+                                                 "from": "spam@example.com"}, {})), \
+                mock.patch.object(Y, "collect_recipients", return_value=(recs, [], [])), \
+                mock.patch.object(Y, "imap_stage", mock.Mock(side_effect=RuntimeError("boom"))), \
+                mock.patch.object(Y.time, "sleep", lambda s: None), \
+                mock.patch("builtins.input", return_value="x"):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = Y.main(["--from", "spam@example.com", "--start", "2026-12-01 09:20",
+                             "--end", "2026-12-01 09:40", "--subject", "Тестовое письмо",
+                             "--yes"])
+        self.assertEqual(rc, 1)
+        self.assertIn("ПРОМЕЖУТОЧНЫЙ ОТЧЁТ", buf.getvalue())
+
+    def test_no_audit_token_exits_1(self):
+        with mock.patch.dict("os.environ", {"Y360_AUDIT_TOKEN": ""}, clear=False):
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc = Y.main(["--from", "a@mjr.ru", "--start", "2026-12-01 09:20",
+                             "--end", "2026-12-01 09:40", "--subject", "т"])
+        self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":

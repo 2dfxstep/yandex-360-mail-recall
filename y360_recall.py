@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-y360_recall.py v2.2 — отзыв письма: аудит-лог Яндекс 360 + IMAP-удаление.
+y360_recall.py v2.3 — отзыв письма: аудит-лог Яндекс 360 + IMAP-удаление.
 
 Этапы:
  1. Поиск: параметры --from/--start/--end/--subject (или интерактив) -> каталог ->
@@ -42,7 +42,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-VERSION = "2.2"
+VERSION = "2.3"
 RECONN_TRIES = 3     # попыток на IMAP-операцию (1 первичная + реконнекты)
 RECONN_PAUSE = 3     # сек между переподключениями
 SOCK_EXC = (imaplib.IMAP4.abort, ssl.SSLError, ConnectionError, OSError, EOFError)
@@ -486,6 +486,51 @@ def fetch_headers(conn, uids):
     return out
 
 
+def search_uids_subject(conn, since, before, subject, tries=2):
+    """UID SEARCH CHARSET UTF-8 SINCE <день> BEFORE <день+1> SUBJECT <литерал>.
+    imaplib не умеет литералы внутри SEARCH — протокол ведём вручную
+    (send/readline). Полнотекстовый бэкенд Яндекса флапает (NO [UNAVAILABLE]
+    Backend error, замер 22.12.2026) — ретраим tries раз; BAD не ретраим.
+    (uids | None, причина)."""
+    payload = subject.encode("utf-8")
+    for attempt in range(tries):
+        tag = conn._new_tag().decode()
+        try:
+            conn.send(("%s UID SEARCH CHARSET UTF-8 SINCE %s BEFORE %s SUBJECT {%d}\r\n"
+                       % (tag, since, before, len(payload))).encode())
+            resp = conn.readline()
+            final = resp
+            if not resp.startswith(b"+"):
+                # tagged-ответ мог прийти сразу (NO/BAD), без continuation
+                if not resp.startswith(tag.encode()):
+                    for _ in range(100):
+                        ln = conn.readline()
+                        final = ln
+                        if ln.startswith(tag.encode()):
+                            break
+                if b"BAD" in final:
+                    return None, final.decode("utf-8", "replace").strip()[:120]
+                time.sleep(1)
+                continue
+            conn.send(payload + b"\r\n")
+            uids, final = [], b""
+            for _ in range(100):
+                ln = conn.readline()
+                if ln.startswith(b"* SEARCH"):
+                    uids.extend(ln[8:].split())
+                if ln.startswith(tag.encode()):
+                    final = ln
+                    break
+            if final.startswith((tag + " OK").encode()):
+                return uids, ""
+            time.sleep(1)
+        except SOCK_EXC:
+            raise
+        except Exception:
+            time.sleep(1)
+    return None, "SUBJECT-SEARCH не ответил после %d попыток" % tries
+
+
 def search_uids(conn, criteria):
     """UID SEARCH по строке критериев. (uids | None, причина_отказа)."""
     try:
@@ -582,13 +627,12 @@ def tail_scan(conn, folder, msgid, since_date):
     return None, True
 
 
-def find_in_folder(conn, folder, msgid, since_date, sender=None):
+def find_in_folder(conn, folder, msgid, since_date, sender=None, subject=None):
     """Ищем письмо по Message-ID в папке. SEARCH HEADER у Яндекса по Message-ID
     не работает (проверено на живых ящиках), поэтому SEARCH + сверка заголовков.
-    Скорость: сначала узкий поиск SINCE <день> BEFORE <день+1> FROM "sender" —
-    если сервер поддержал критерии и вернул кандидатов, сверяются только они.
-    Пустой узкий результат или отсутствие msgid среди кандидатов НЕ доверяются
-    (сервер может молча игнорировать FROM) — выполняется полный поиск SINCE <день>.
+    Скорость: три уровня сужения — SINCE+BEFORE+FROM "sender", затем
+    SINCE+BEFORE+SUBJECT (полнотекстовый бэкенд флапает: две попытки, NO/пусто
+    не доверяются), затем полный SINCE <день> + FETCH по пачкам.
     Возвращает (uid | None, имя_папки если папка реально проверена, иначе None,
     надёжно ли проверена папка: True — SEARCH или хвостовой скан дали ответ,
     False — SEARCH не ответил и скан не дал результата).
@@ -609,7 +653,15 @@ def find_in_folder(conn, folder, msgid, since_date, sender=None):
             for uid, mid in fetch_headers(conn, narrow):
                 if mid == msgid:
                     return uid, folder, True
-        # пусто или msgid не среди суженных — не доверяем сужению, полный поиск
+        # пусто или msgid не среди суженных — не доверяем сужению
+    if subject and before:
+        subj_uids, _serr = search_uids_subject(conn, since_date, before, subject)
+        if subj_uids:
+            log("  SEARCH сужён (SINCE/BEFORE/SUBJECT): %d кандидатов" % len(subj_uids))
+            for uid, mid in fetch_headers(conn, subj_uids):
+                if mid == msgid:
+                    return uid, folder, True
+        # пусто/NO/BAD — не доверяем SUBJECT-сужению, идём на полный SINCE
     try:
         uids, err = search_uids(conn, "SINCE %s" % since_date)
     except SOCK_EXC as e:
@@ -1162,7 +1214,7 @@ def main():
                     tname = match_audit_folder(target, folders)
                     if tname:
                         try:
-                            uid, checked, verified = imap_retry(box, find_in_folder, tname, msgid, imap_date, args.from_q)
+                            uid, checked, verified = imap_retry(box, find_in_folder, tname, msgid, imap_date, args.from_q, args.subject)
                         except Exception as e:
                             log("  ! папка %s недоступна после %d попыток: %s"
                                 % (decode_mod_utf7(tname), RECONN_TRIES, str(e)[:80]))
@@ -1183,7 +1235,7 @@ def main():
                         if checked and f == checked:
                             continue
                         try:
-                            uid2, folder, _v = imap_retry(box, find_in_folder, f, msgid, imap_date, args.from_q)
+                            uid2, folder, _v = imap_retry(box, find_in_folder, f, msgid, imap_date, args.from_q, args.subject)
                         except Exception as e:
                             log("  ! папка %s недоступна после %d попыток: %s"
                                 % (decode_mod_utf7(f), RECONN_TRIES, str(e)[:80]))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-y360_recall.py v2.1 — отзыв письма: аудит-лог Яндекс 360 + IMAP-удаление.
+y360_recall.py v2.2 — отзыв письма: аудит-лог Яндекс 360 + IMAP-удаление.
 
 Этапы:
  1. Поиск: параметры --from/--start/--end/--subject (или интерактив) -> каталог ->
@@ -42,7 +42,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-VERSION = "2.1"
+VERSION = "2.2"
 RECONN_TRIES = 3     # попыток на IMAP-операцию (1 первичная + реконнекты)
 RECONN_PAUSE = 3     # сек между переподключениями
 SOCK_EXC = (imaplib.IMAP4.abort, ssl.SSLError, ConnectionError, OSError, EOFError)
@@ -467,8 +467,9 @@ def match_audit_folder(audit_name, folders):
 def fetch_headers(conn, uids):
     """Пачечный FETCH заголовков MESSAGE-ID. Возвращает [(uid, message-id)]."""
     out = []
-    for i in range(0, len(uids), 100):
-        batch = uids[i:i + 100]
+    # 500 вместо 100: на живом ящике 1831 письмо — 20 с против 80 с (замер 22.12.2026)
+    for i in range(0, len(uids), 500):
+        batch = uids[i:i + 500]
         typ, data = conn.uid("FETCH", b",".join(batch),
                              "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
         if typ != "OK":

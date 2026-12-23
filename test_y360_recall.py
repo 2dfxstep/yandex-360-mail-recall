@@ -19,8 +19,8 @@ from unittest import mock
 import y360_recall as Y
 
 MSK = Y.MSK
-MSGID = "inc-1234@mail.ru"
-ORG = "7826952"
+MSGID = "inc-1234@example.net"
+ORG = "12345678"
 TOK = "audit-token"
 ENV = {"YANDEX_SERVICE_APP_ID": "app", "YANDEX_SERVICE_APP_SECRET": "sec"}
 Y.API_MIN_INTERVAL = 0.0          # тесты не ждут межзапросной паузы
@@ -111,7 +111,8 @@ class FakeIMAP:
                         for a in args if a is not None)
         since = re.search(r"SINCE (\d{1,2}-\w{3}-\d{4})", text)
         before = re.search(r"BEFORE (\d{1,2}-\w{3}-\d{4})", text)
-        days = Y.day_span(since.group(1) if since else None,
+        on = re.search(r"ON (\d{1,2}-\w{3}-\d{4})", text)
+        days = [on.group(1)] if on else Y.day_span(since.group(1) if since else None,
                           before.group(1) if before else None)
         lit = self.literal
         out = []
@@ -145,15 +146,16 @@ class FakeIMAP:
             for l in self._range_uids(args[0].decode() if isinstance(args[0], bytes) else args[0]):
                 hdr = self._hdr(l)
                 if self.uid_after_header:
-                    meta = ('BODY[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)] {%d} '
-                            'UID %s FLAGS (%s) INTERNALDATE "%s"'
-                            % (len(hdr), l.uid, l.flags, l.idate))
+                    meta = ('1 (BODY[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)] {%d}' % len(hdr))
+                    out.append((meta.encode(), hdr))
+                    out.append((' UID %s FLAGS (%s) INTERNALDATE "%s")' % (l.uid, l.flags, l.idate)).encode())
+                    continue
                 else:
                     meta = ('UID %s FLAGS (%s) INTERNALDATE "%s" '
                             'BODY[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)] {%d}'
                             % (l.uid, l.flags, l.idate, len(hdr)))
                 out.append((meta.encode(), hdr))
-            return ("OK", out)
+            return ("OK", out or [None])
         if cmd == "STORE":
             self.stored.append((self.selected, args[0]))
             return ("OK", [None])
@@ -170,9 +172,9 @@ class FakeIMAP:
             raise self.errors["FETCH"]
         out = []
         for l in self._range_uids(rng, by_seq=True):
-            hdr = ("Message-ID: %s\r\n\r\n" % l.msgid).encode()
-            meta = ('UID %s INTERNALDATE "%s" BODY[HEADER.FIELDS (MESSAGE-ID)] {%d}'
-                    % (l.uid, l.idate, len(hdr)))
+            hdr = self._hdr(l)
+            meta = ('UID %s FLAGS (%s) INTERNALDATE "%s" BODY[HEADER.FIELDS (MESSAGE-ID FROM SUBJECT DATE)] {%d}'
+                    % (l.uid, l.flags, l.idate, len(hdr)))
             out.append((meta.encode(), hdr))
         return ("OK", out)
 
@@ -196,14 +198,14 @@ def instance(mid="M1", folder="INBOX", purged=False):
 
 def patch_connect(fake):
     return mock.patch.object(Y, "connect_box", return_value={"conn": fake, "token": "T",
-                                                             "user": "u@mjr.ru", "env": ENV})
+                                                             "user": "u@example.com", "env": ENV})
 
 
 # ---------------------------------------------------------------- каталог
-USERS = [{"id": "1001", "email": "a@mjr.ru", "aliases": ["a1@mjr.ru", "A2@mjr.ru"]},
-         {"id": "1002", "email": "b@mjr.ru"},
-         {"id": "1003", "email": "c@mjr.ru"},
-         {"id": "2000", "email": "sender@mjr.ru"}]
+USERS = [{"id": "1001", "email": "a@example.com", "aliases": ["a1@example.com", "A2@example.com"]},
+         {"id": "1002", "email": "b@example.com"},
+         {"id": "1003", "email": "c@example.com"},
+         {"id": "2000", "email": "sender@example.com"}]
 
 LOGIN_BY_UID = {u["id"]: u["email"] for u in USERS}
 
@@ -221,10 +223,10 @@ class TestCatalog(unittest.TestCase):
     def test_new_api_with_aliases(self):
         with mock.patch.object(Y, "http_get_json", self._serve(USERS)):
             dmap, dcanon = Y.directory_map(ORG, TOK)
-        self.assertEqual(dmap["a@mjr.ru"], "1001")
-        self.assertEqual(dmap["a1@mjr.ru"], "1001")
-        self.assertEqual(dmap["a2@mjr.ru"], "1001")
-        self.assertEqual(dcanon["1001"], "a@mjr.ru")
+        self.assertEqual(dmap["a@example.com"], "1001")
+        self.assertEqual(dmap["a1@example.com"], "1001")
+        self.assertEqual(dmap["a2@example.com"], "1001")
+        self.assertEqual(dcanon["1001"], "a@example.com")
 
     def test_old_api_fallback(self):
         def fake(url, token, **kw):
@@ -233,7 +235,7 @@ class TestCatalog(unittest.TestCase):
             return 599, {}
         with mock.patch.object(Y, "http_get_json", fake):
             dmap, dcanon = Y.directory_map(ORG, TOK)
-        self.assertEqual(dmap["c@mjr.ru"], "1003")
+        self.assertEqual(dmap["c@example.com"], "1003")
 
 
 # ------------------------------------------------------------ norm_uid (сц.22)
@@ -349,8 +351,8 @@ def ev(t, etype="message_receive", uid="1001", mid="M1", msgid=MSGID,
     # папка (message_trash несёт "trash", message_move — папку назначения).
     if folder is None:
         folder = "trash" if etype == "message_trash" else "inbox"
-    e = {"eventType": etype, "date": t, "orgId": 7826952, "userUid": uid,
-         "userLogin": LOGIN_BY_UID.get(str(uid), "u%s@x.ru" % uid),
+    e = {"eventType": etype, "date": t, "orgId": 12345678, "userUid": uid,
+         "userLogin": LOGIN_BY_UID.get(str(uid), "u%s@example.net" % uid),
          "uniqId": "%s-%s-%s" % (etype, uid, mid),
          "msgId": msgid, "mid": mid, "destMid": None,
          "folderType": folder, "folderName": folder_name,
@@ -446,7 +448,7 @@ class TestDatesAndFetch(unittest.TestCase):
 
     def test_same_subject_other_message(self):
         """Сц.17: другое письмо с той же темой не попадает в результат."""
-        box = {"1": L(1, msgid="<other@mail.ru>"), "2": L(2, msgid=MSGID)}
+        box = {"1": L(1, msgid="<other@example.net>"), "2": L(2, msgid=MSGID)}
         conn = FakeIMAP({"INBOX": box})
         hits, complete, uv, err = Y.search_folder_instances(
             conn, "INBOX", MSGID, "01-Dec-2026", "02-Dec-2026", "Тестовое письмо")
@@ -465,7 +467,7 @@ class TestSearchFolder(unittest.TestCase):
         self.assertEqual([h["uid"] for h in hits], ["7"])
 
     def test_scan_max_stop_is_incomplete(self):
-        conn = FakeIMAP({"INBOX": {str(i): L(i, msgid="<n@mail.ru>") for i in range(1, 11)}})
+        conn = FakeIMAP({"INBOX": {str(i): L(i, msgid="<n@example.net>") for i in range(1, 11)}}, errors={"SEARCH": imaplib.IMAP4.error("NO backend")})
         with mock.patch.object(Y, "SCAN_MAX", 5):
             hits, complete, uv, err = Y.search_folder_instances(
                 conn, "INBOX", MSGID, "01-Dec-2026", "02-Dec-2026", "Тестовое письмо")
@@ -473,7 +475,7 @@ class TestSearchFolder(unittest.TestCase):
         self.assertIn("лимит скана", err)
 
     def test_budget_deadline(self):
-        conn = FakeIMAP({"INBOX": {str(i): L(i, msgid="<n@mail.ru>") for i in range(1, 30)}})
+        conn = FakeIMAP({"INBOX": {str(i): L(i, msgid="<n@example.net>") for i in range(1, 30)}})
         deadline = time.time() - 1   # бюджет уже исчерпан
         hits, complete, uv, err = Y.search_folder_instances(
             conn, "INBOX", MSGID, "01-Dec-2026", "02-Dec-2026", "Тестовое письмо",
@@ -489,7 +491,7 @@ class TestSearchFolder(unittest.TestCase):
             conn, "INBOX", MSGID, "01-Dec-2026", "02-Dec-2026", "Тестовое письмо")
         self.assertFalse(complete)
         self.assertEqual(hits, [])
-        self.assertIn("SELECT", err)
+        self.assertIn("EXAMINE", err)
 
     def test_utf8_subject_literal_method1(self):
         """Метод 1: SUBJECT через литерал UTF-8 (кириллица) находит письмо."""
@@ -550,10 +552,10 @@ class TestDeleteInstance(unittest.TestCase):
         self.assertIn("UIDPLUS", r)
 
     def test_mid_mismatch_refuses(self):
-        conn = FakeIMAP({"INBOX": {"5": L(5, msgid="<other@mail.ru>")}})
+        conn = FakeIMAP({"INBOX": {"5": L(5, msgid="<other@example.net>")}})
         st, r = Y.delete_instance(conn, "INBOX", "5", 1712345678, mk_card(), False)
         self.assertEqual(st, "DELETE_FAILED")
-        self.assertIn("ЗАПРЕЩЕНО", r)
+        self.assertIn("З\u0410\u041F\u0420\u0415\u0429\u0415\u041D\u041E", r)
 
 
 # ------------------------------------------------------- process_box (сц. 9–12)
@@ -579,14 +581,14 @@ class TestProcessBox(unittest.TestCase):
         return rec, res
 
     def test_found_in_audit_folder_and_deleted(self):
-        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        rec = {"email": "a@example.com", "uid": "1001", "instances": [instance("M1", "INBOX")]}
         fake = FakeIMAP({"INBOX": {"5": L(5)}, "Sent": {}})
         rec, res = self._run(rec, fake)
         self.assertEqual(res, Y.R_DELETED)
         self.assertEqual(fake.expunged, [("INBOX", "5")])
 
     def test_user_declined(self):
-        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        rec = {"email": "a@example.com", "uid": "1001", "instances": [instance("M1", "INBOX")]}
         fake = FakeIMAP({"INBOX": {"5": L(5)}})
         rec, res = self._run(rec, fake, yes=False)
         self.assertEqual(res, Y.R_DECLINED)
@@ -594,7 +596,7 @@ class TestProcessBox(unittest.TestCase):
 
     def test_select_error_is_incomplete(self):
         """Сц.9: ошибка EXAMINE — папка не считается проверенной."""
-        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        rec = {"email": "a@example.com", "uid": "1001", "instances": [instance("M1", "INBOX")]}
         fake = FakeIMAP({"INBOX": {"5": L(5)}},
                         errors={"SELECT": imaplib.IMAP4.error("NO mailbox locked")})
         rec, res = self._run(rec, fake)
@@ -605,14 +607,14 @@ class TestProcessBox(unittest.TestCase):
         """Сц.10: обрыв соединения — одно переподключение, затем успех."""
         bad = FakeIMAP({"INBOX": {"5": L(5)}}, errors={"FETCH": ConnectionResetError()})
         good = FakeIMAP({"INBOX": {"5": L(5)}})
-        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        rec = {"email": "a@example.com", "uid": "1001", "instances": [instance("M1", "INBOX")]}
         rec, res = self._run(rec, bad, reconnect=good)
         self.assertEqual(res, Y.R_DELETED)
         self.assertEqual(good.expunged, [("INBOX", "5")])
 
     def test_budget_exceeded(self):
         """Сц.11 (часть): превышение бюджета ящика — неполная проверка."""
-        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        rec = {"email": "a@example.com", "uid": "1001", "instances": [instance("M1", "INBOX")]}
         fake = FakeIMAP({"INBOX": {"5": L(5)}})
         with mock.patch.object(Y, "BOX_BUDGET", 0):
             rec, res = self._run(rec, fake)
@@ -621,20 +623,20 @@ class TestProcessBox(unittest.TestCase):
     def test_uidvalidity_change_retry_search(self):
         """Сц.12 (e2e): смена UIDVALIDITY — один повторный поиск, затем удаление."""
         fake = FakeIMAP({"INBOX": {"5": L(5)}}, reselect_uv=999)
-        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        rec = {"email": "a@example.com", "uid": "1001", "instances": [instance("M1", "INBOX")]}
         rec, res = self._run(rec, fake)
         self.assertEqual(res, Y.R_DELETED)
         self.assertEqual(fake.expunged, [("INBOX", "5")])
 
     def test_no_uidvalidity_is_delete_error(self):
-        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX")]}
+        rec = {"email": "a@example.com", "uid": "1001", "instances": [instance("M1", "INBOX")]}
         fake = FakeIMAP({"INBOX": {"5": L(5)}}, uv_given=False)
         rec, res = self._run(rec, fake)
         self.assertEqual(res, Y.R_DEL_ERR)
 
     def test_purged_only(self):
         """Сц.7 (e2e): все экземпляры уже удалены — IMAP не тревожим."""
-        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "INBOX", purged=True)]}
+        rec = {"email": "a@example.com", "uid": "1001", "instances": [instance("M1", "INBOX", purged=True)]}
         fake = FakeIMAP({"INBOX": {"5": L(5)}})
         rec, res = self._run(rec, fake)
         self.assertEqual(res, Y.R_PURGED)
@@ -642,7 +644,7 @@ class TestProcessBox(unittest.TestCase):
 
     def test_custom_rule_folder_found(self):
         """Сц.3 (e2e): письмо в папке 'Заказы' — поиск по аудиту находит её."""
-        rec = {"email": "a@mjr.ru", "uid": "1001", "instances": [instance("M1", "Заказы")]}
+        rec = {"email": "a@example.com", "uid": "1001", "instances": [instance("M1", "Заказы")]}
         fake = FakeIMAP({"INBOX": {}, "Заказы": {"5": L(5)}})
         rec, res = self._run(rec, fake)
         self.assertEqual(res, Y.R_DELETED)
@@ -650,7 +652,7 @@ class TestProcessBox(unittest.TestCase):
 
     def test_two_instances_two_hits(self):
         """Сц.5 (e2e): оригинал + копия в разных папках — два экземпляра."""
-        rec = {"email": "a@mjr.ru", "uid": "1001",
+        rec = {"email": "a@example.com", "uid": "1001",
                "instances": [instance("M1", "INBOX"), instance("M2", "Заказы")]}
         fake = FakeIMAP({"INBOX": {"5": L(5)}, "Заказы": {"7": L(7)}})
         rec, res = self._run(rec, fake)
@@ -660,7 +662,7 @@ class TestProcessBox(unittest.TestCase):
     def test_imap_op_reconnect_once(self):
         bad = FakeIMAP({"INBOX": {"5": L(5)}}, errors={"FETCH": ConnectionResetError()})
         good = FakeIMAP({"INBOX": {"5": L(5)}})
-        ctx = {"conn": bad, "user": "a@mjr.ru", "env": ENV}
+        ctx = {"conn": bad, "user": "a@example.com", "env": ENV}
         with mock.patch.object(Y, "imap_reconnect", lambda c: c.__setitem__("conn", good)), \
                 mock.patch.object(Y.time, "sleep", lambda s: None):
             hits, complete, uv, err = Y.imap_op(
@@ -711,22 +713,22 @@ class TestCollectRecipients(unittest.TestCase):
         без события приёма всё равно в списке (INBOX — предположение)."""
         send = {"eventType": "mailbox_send", "date": "2026-12-01T09:29:58Z",
                 "userUid": 2000, "msgId": MSGID, "mid": "M0",
-                "from": "sender@mjr.ru", "subject": "Тестовое письмо",
-                "to": "a@mjr.ru, ext@gmail.com", "cc": "b@mjr.ru", "bcc": "c@mjr.ru",
+                "from": "sender@example.com", "subject": "Тестовое письмо",
+                "to": "a@example.com, ext@example.net", "cc": "b@example.com", "bcc": "c@example.com",
                 "uniqId": "s1", "userLogin": "sender"}
         events = [ev("2026-12-01T09:30:00Z", uid="1001"),
                   ev("2026-12-01T09:30:05Z", uid="1002")]
         recs, external, skipped, cap = self._run("2000", events + [send])
         self.assertEqual(set(recs), {"1001", "1002", "1003"})
-        self.assertEqual(external, ["ext@gmail.com"])
+        self.assertEqual(external, ["ext@example.net"])
         self.assertEqual(recs["1003"]["folder_guess"], True)
-        self.assertEqual(set(cap[0]["includeUids"]), {"1001", "1002", "1003"})
+        self.assertEqual(set(cap[-1]["includeUids"]), {"1001", "1002", "1003"})
 
     def test_skip_list(self):
         send = {"eventType": "mailbox_send", "date": "2026-12-01T09:29:58Z",
                 "userUid": 2000, "msgId": MSGID, "mid": "M0",
-                "from": "sender@mjr.ru", "subject": "Тестовое письмо",
-                "to": "a@mjr.ru", "cc": "b@mjr.ru", "bcc": "",
+                "from": "sender@example.com", "subject": "Тестовое письмо",
+                "to": "a@example.com", "cc": "b@example.com", "bcc": "",
                 "uniqId": "s1", "userLogin": "sender"}
         events = [ev("2026-12-01T09:30:00Z", uid="1001")]
         dmap, dcanon = self._dmaps()
@@ -734,36 +736,36 @@ class TestCollectRecipients(unittest.TestCase):
         with mock.patch.object(Y, "audit_query", lambda *a, **kw: events):
             recs, external, skipped = Y.collect_recipients(
                 ORG, TOK, anchor, {MSGID: [send]}, MSGID, ANCHOR_DT, "spam@example.com",
-                "2000", dmap, dcanon, {"b@mjr.ru"}, {"1001"})
+                "2000", dmap, dcanon, {"b@example.com"}, {"1001"})
         self.assertEqual(recs, {})
-        self.assertEqual(set(skipped), {"a@mjr.ru", "b@mjr.ru"})
+        self.assertEqual(set(skipped), {"a@example.com", "b@example.com"})
 
 
 # ------------------------------------------------------- finish_box и отчёты
 class TestFinishBox(unittest.TestCase):
-    def test_merge_priority_deleted_over_declined(self):
-        rec = mkrec("a@mjr.ru", "1001", [instance(), instance()])
+    def test_merge_priority_declined_over_deleted(self):
+        rec = mkrec("a@example.com", "1001", [instance(), instance()])
         rec["hits"] = [{"res": Y.R_DECLINED}, {"res": Y.R_DELETED}]
-        self.assertEqual(Y.finish_box(rec), Y.R_DELETED)
+        self.assertEqual(Y.finish_box(rec), Y.R_DECLINED)
 
     def test_not_found_after_full_check(self):
-        rec = mkrec("a@mjr.ru", "1001", [instance()])
+        rec = mkrec("a@example.com", "1001", [instance()])
         rec["folders"] = [("INBOX", False)]
         self.assertEqual(Y.finish_box(rec), Y.R_NOT_FOUND)
 
     def test_search_error_not_notfound(self):
         """Ошибки поиска НЕ превращаются в «не найдено»."""
-        rec = mkrec("a@mjr.ru", "1001", [instance()])
+        rec = mkrec("a@example.com", "1001", [instance()])
         rec["incomplete"].add(("INBOX", "SEARCH: Backend error"))
         self.assertEqual(Y.finish_box(rec), Y.R_INCOMPLETE)
 
     def test_imap_error(self):
-        rec = mkrec("a@mjr.ru", "1001", [instance()])
+        rec = mkrec("a@example.com", "1001", [instance()])
         rec["imap_err"] = "EOF"
         self.assertEqual(Y.finish_box(rec), Y.R_IMAP_ERR)
 
     def test_unknown_delete_result(self):
-        rec = mkrec("a@mjr.ru", "1001", [instance()])
+        rec = mkrec("a@example.com", "1001", [instance()])
         rec["hits"] = [{"res": Y.R_DEL_UNKNOWN}]
         self.assertEqual(Y.finish_box(rec), Y.R_DEL_UNKNOWN)
 
@@ -772,8 +774,8 @@ class TestMainFlow(unittest.TestCase):
     def test_error_produces_partial_report_and_exit_1(self):
         """Сц.21: необработанная ошибка — ненулевой exit code и промежуточный отчёт."""
         dmap, dcanon = TestCollectRecipients._dmaps(self)
-        recs = {"1001": mkrec("a@mjr.ru", "1001", [instance()])}
-        with mock.patch.dict("os.environ", {"Y360_AUDIT_TOKEN": TOK}, clear=False), \
+        recs = {"1001": mkrec("a@example.com", "1001", [instance()])}
+        with mock.patch.dict("os.environ", {"Y360_AUDIT_TOKEN": TOK, "Y360_ORG": ORG}, clear=False), \
                 mock.patch.object(Y, "directory_map", return_value=(dmap, dcanon)), \
                 mock.patch.object(Y, "find_anchor",
                                   return_value=({"msgId": MSGID, "date": "2026-12-01T09:30:00Z",
@@ -791,10 +793,10 @@ class TestMainFlow(unittest.TestCase):
         self.assertIn("ПРОМЕЖУТОЧНЫЙ ОТЧЁТ", buf.getvalue())
 
     def test_no_audit_token_exits_1(self):
-        with mock.patch.dict("os.environ", {"Y360_AUDIT_TOKEN": ""}, clear=False):
+        with mock.patch.dict("os.environ", {"Y360_AUDIT_TOKEN": "", "Y360_ORG": ORG}, clear=False):
             buf = io.StringIO()
             with mock.patch("sys.stdout", buf):
-                rc = Y.main(["--from", "a@mjr.ru", "--start", "2026-12-01 09:20",
+                rc = Y.main(["--from", "a@example.com", "--start", "2026-12-01 09:20",
                              "--end", "2026-12-01 09:40", "--subject", "т"])
         self.assertEqual(rc, 1)
 

@@ -1,0 +1,311 @@
+            q.append("%s=%s" % (k, urllib.parse.quote(params[k])))
+    tok, pages, seen_toks, ev, uniq = None, 0, set(), [], set()
+    while True:
+        pages += 1
+        if tok:
+            if tok in seen_toks:
+                raise RuntimeError("аудит: сервер повторяет pageToken — выборка неполная (страниц %d)" % pages)
+            seen_toks.add(tok)
+        url = (AUDIT_API.format(org=org) + "?" + "&".join(q)
+               + (("&pageToken=" + urllib.parse.quote(tok)) if tok else ""))
+        st, d = 599, {}
+        for attempt in range(2):
+            if attempt:
+                time.sleep(2)
+            st, d = http_get_json(url, token)
+            if st != 599:
+                break
+        if st != 200:
+            raise RuntimeError("audit API HTTP %s (страница %d)" % (st, pages))
+        page_ev = d.get("events")
+        if not isinstance(page_ev, list):
+            raise RuntimeError("audit API: неожиданная структура ответа (страница %d)" % pages)
+        for e in page_ev:
+            if client_uids is not None and norm_uid(e.get("userUid")) not in client_uids:
+                continue
+            if client_types and e.get("eventType") not in client_types:
+                continue
+            key = e.get("uniqId") or (e.get("eventType"), e.get("userLogin"), e.get("date"), e.get("mid"))
+            if key in uniq:
+                continue
+            uniq.add(key)
+            ev.append(e)
+        tok = d.get("nextPageToken")
+        if not tok:
+            return ev
+        if pages >= AUDIT_MAX_PAGES:
+            raise RuntimeError("аудит: выборка оборвана на %d страницах" % pages)
+        time.sleep(0.05)
+
+
+def probe_filters(org, token):
+    """Живая проверка серверных фильтров includeUids и types (ТЗ 8): одинаковый
+    короткий интервал, один запрос без фильтров, один с includeUids, один с
+    types; сравнение и распределение по userUid и типам. Только чтение."""
+    now = datetime.now(timezone.utc)
+    base = {"afterDate": iso_utc(now - timedelta(minutes=2)), "beforeDate": iso_utc(now)}
+    ev1 = audit_query(org, token, base)
+    log("Без фильтров: %d событий" % len(ev1))
+    if not ev1:
+        log("  событий нет — увеличьте окно в probe_filters или проверьте права токена")
+        return
+    cnt_t, cnt_u = {}, {}
+    for e in ev1:
+        cnt_t[e.get("eventType")] = cnt_t.get(e.get("eventType"), 0) + 1
+        u = norm_uid(e.get("userUid")) or "—"
+        cnt_u[u] = cnt_u.get(u, 0) + 1
+    log("  по типам: %s" % ", ".join("%s=%d" % kv for kv in sorted(cnt_t.items(), key=lambda x: -x[1])))
+    top = sorted(cnt_u.items(), key=lambda x: -x[1])[:10]
+    log("  по userUid: %d уникальных; top10: %s"
+        % (len(cnt_u), ", ".join("%s=%d" % kv for kv in top)))
+    uid0 = next((uid for uid, _ in top if uid != "—"), None)
+    if uid0 is None:
+        log("Нет корректных userUid для проверки фильтра")
+        return
+    ev2 = audit_query(org, token, dict(base, includeUids=(uid0,)))
+    others = {norm_uid(e.get("userUid")) for e in ev2} - {uid0}
+    log("С includeUids=%s: %d событий (ожидалось <=%d); посторонних userUid: %d"
+        % (uid0, len(ev2), cnt_u[uid0], len(others)))
+    ok_u = (not others) and len(ev2) <= cnt_u[uid0]
+    ev3 = audit_query(org, token, dict(base, types=("message_receive", "message_purge")))
+    bad_t = {e.get("eventType") for e in ev3} - {"message_receive", "message_purge"}
+    log("С types=message_receive+message_purge: %d событий; посторонних типов: %s"
+        % (len(ev3), ", ".join(sorted(bad_t)) or "нет"))
+    if ok_u and not bad_t:
+        log("ВЫВОД: серверные фильтры работают — расширенный аудит может полагаться на них.")
+    else:
+        log("ВЫВОД: фильтры ненадёжны — клиентская фильтрация ОБЯЗАТЕЛЬНА (в v2.5 включена всегда).")
+
+
+# --------------------------------------------------------------- каталог
+def _dir_item_to_users(u, got, canon):
+    """Пользователь каталога -> email/алиасы -> uid (строка) + канонический адрес.
+    False — запись непригодна (нет числового uid или ни одного корректного email)."""
+    uid = norm_uid(u.get("id"))
+    if uid is None:
+        return False
+    ems = []
+    for k in ("email", "default_email"):
+        v = (u.get(k) or "").strip().lower()
+        if EMAIL_RE.match(v) and v not in ems:
+            ems.append(v)
+    for c in u.get("contacts") or []:
+        if isinstance(c, dict) and c.get("type") == "email" and c.get("alias"):
+            v = str(c.get("value") or "").strip().lower()
+            if EMAIL_RE.fullmatch(v) and v not in ems:
+                ems.append(v)
+    domains = {v.rsplit("@", 1)[1] for v in ems}
+    for a in (u.get("aliases") or []):
+        v = (a if isinstance(a, str) else ((a.get("email") if isinstance(a, dict) else "") or "")).strip().lower()
+        if EMAIL_RE.fullmatch(v) and v not in ems:
+            ems.append(v)
+        elif re.fullmatch(r"[a-z0-9._%+\-]+", v) and len(domains) == 1:
+            v = v + "@" + next(iter(domains))
+            if v not in ems:
+                ems.append(v)
+    if not ems:
+        return False
+    canon.setdefault(uid, ems[0])
+    for em in ems:
+        if em in got and got[em] != uid:
+            return False
+        got[em] = uid
+    return True
+
+
+def directory_map_new(org, token):
+    """Актуальный (документированный) Directory API: items + total.
+    Возвращает (email->uid, uid->канонический email) или None (ошибка/неполная
+    пагинация/плохая структура)."""
+    got, canon, offset, seen_ids = {}, {}, 0, set()
+    while True:
+        st, d = http_get_json(DIR_API_NEW.format(org=org, offset=offset), token)
+        if st != 200:
+            return None
+        items = d.get("items")
+        if not isinstance(items, list):
+            return None
+        total = d.get("total")
+        if not isinstance(total, int) or total < 0:
+            return None
+        if not items:
+            if offset < total:
+                return None
+            break
+        for u in items:
+            if not isinstance(u, dict) or not _dir_item_to_users(u, got, canon):
+                return None
+            uid = norm_uid(u.get("id"))
+            if uid in seen_ids:
+                return None
+            seen_ids.add(uid)
+        offset += len(items)
+        if offset >= total:
+            break
+        if offset > 20000:
+            return None
+    return (got, canon) if got else None
+
+
+def directory_map_old(org, token, max_pages=10):
+    """Старый endpoint (fallback): users + пагинация page. Fail-closed."""
+    got, canon, page, seen_ids = {}, {}, 1, set()
+    while page <= max_pages:
+        st, d = http_get_json(DIR_API_OLD.format(org=org, page=page), token)
+        if st != 200:
+            log("! каталог (старый endpoint) недоступен (HTTP %s)" % st)
+            return None
+        users = d.get("users")
+        if not isinstance(users, list) or not users:
+            return None
+        for u in users:
+            if not isinstance(u, dict) or not _dir_item_to_users(u, got, canon):
+                return None
+            uid = norm_uid(u.get("id"))
+            if uid in seen_ids:
+                return None
+            seen_ids.add(uid)
+        if len(users) < 1000:
+            return (got, canon) or None
+        page += 1
+    log("! каталог: достигнут лимит страниц (%d) — выборка неполная" % max_pages)
+    return None
+
+
+def directory_map(org, token):
+    """(email -> uid-строка, uid -> канонический email). Основной — актуальный
+    endpoint, старый — fallback."""
+    got = directory_map_new(org, token)
+    if got is not None:
+        return got
+    log("Пробую fallback: старый directory endpoint...")
+    return directory_map_old(org, token)
+
+
+# ------------------------------------------------------------ token-exchange
+def service_token(app_id, app_secret, user_email, retries=2):
+    """Токен ящика user_email через сервисное приложение (token-exchange), с кешем."""
+    key = user_email.lower()
+    cached = TOKEN_CACHE.get(key)
+    if cached:
+        tok, ts, exp = cached
+        if time.time() - ts < min(TOKEN_TTL_MIN * 60, (exp or 3600) - 300):
+            return tok
+    data = urllib.parse.urlencode({
+        "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+        "client_id": app_id,
+        "client_secret": app_secret,
+        "subject_token": user_email,
+        "subject_token_type": "urn:yandex:params:oauth:token-type:email",
+    }).encode()
+    last_err = None
+    for attempt in range(max(1, retries)):
+        try:
+            d = http_post(TOKEN_URL, data)
+            tok = d.get("access_token")
+            if not tok:
+                raise RuntimeError("в ответе нет access_token")
+            TOKEN_CACHE[key] = (tok, time.time(), int(d.get("expires_in") or 3600))
+            return tok
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")[:200]
+            if e.code in (429, 500, 502, 503, 504) and attempt + 1 < retries:
+                last_err = "HTTP %s: %s" % (e.code, body)
+                time.sleep(min(2.0 * (attempt + 1), 9))
+                continue
+            raise RuntimeError("token-exchange HTTP %s: %s" % (e.code, body))
+        except Exception as e:
+            last_err = str(e)
+            time.sleep(1.5)
+    raise RuntimeError("token-exchange не удался: %s" % last_err)
+
+
+# --------------------------------------------------------------- IMAP-часть
+SOCK_EXC = (imaplib.IMAP4.abort, ssl.SSLError, ConnectionError,
+            OSError, EOFError, TimeoutError)
+IMAP_HOST = "imap.yandex.com"
+IMAP_PORT = 993
+
+
+def exc_kind(e):
+    """Категория сетевого сбоя — для лога переподключений."""
+    s = str(e)
+    if isinstance(e, TimeoutError) or "timed out" in s or "timeout" in s.lower():
+        return "таймаут"
+    if isinstance(e, ssl.SSLError):
+        return "SSL"
+    if isinstance(e, EOFError) or "EOF" in s:
+        return "EOF"
+    if isinstance(e, ConnectionError):
+        return "TCP"
+    return "сеть"
+
+
+def decode_mod_utf7(name):
+    """IMAP modified UTF-7 -> читаемый текст."""
+    def dec(m):
+        s = m.group(1)
+        if s.endswith("-"):
+            s = s[:-1]
+        if not s:
+            return "&"
+        try:
+            b = s.replace(",", "/") + "=" * (-len(s) % 4)
+            return base64.b64decode(b).decode("utf-16-be")
+        except Exception:
+            return m.group(0)
+    return re.sub(r"&([A-Za-z0-9+,]*-?)", dec, name)
+
+
+def xoauth2_string(user, token):
+    return "user=%s\x01auth=Bearer %s\x01\x01" % (user, token)
+
+
+def imap_connect(user, token, timeout=SOCKET_TIMEOUT):
+    """Соединение с явным SSL-контекстом (проверка сертификатов включена).
+    Таймаут действует на все операции сокета (ТЗ: 30 с)."""
+    ctx = ssl.create_default_context()
+    try:
+        conn = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, timeout=timeout, ssl_context=ctx)
+    except TypeError:
+        conn = imaplib.IMAP4_SSL(IMAP_HOST, IMAP_PORT, ssl_context=ctx)
+    try:
+        conn.sock.settimeout(timeout)
+    except Exception:
+        pass
+    try:
+        conn.authenticate("XOAUTH2", lambda x: xoauth2_string(user, token).encode())
+    except BaseException:
+        disconnect(conn)
+        raise
+    return conn
+
+
+def disconnect(conn):
+    """Закрытие транспорта без CLOSE/EXPUNGE."""
+    if conn is not None:
+        try:
+            conn.shutdown()
+        except Exception:
+            pass
+
+
+def check_budget(deadline, conn=None):
+    if deadline is None:
+        return
+    left = deadline - time.time()
+    if left <= 0:
+        raise TimeoutError("бюджет ящика исчерпан")
+    if conn is not None and getattr(conn, "sock", None) is not None:
+        conn.sock.settimeout(min(SOCKET_TIMEOUT, left))
+
+
+def imap_reconnect(ctx):
+    """Повторяем только операцию чтения целиком, включая EXAMINE."""
+    disconnect(ctx.get("conn"))
+    ctx["conn"] = None
+    check_budget(ctx.get("deadline"))
+    env = ctx["env"]
+    ctx["token"] = service_token(env.get("YANDEX_SERVICE_APP_ID"),
+                                 env.get("YANDEX_SERVICE_APP_SECRET"), ctx["user"])
+    check_budget(

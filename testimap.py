@@ -19,11 +19,11 @@
 загрузка полных писем) не используются.
 
 Пример:
-  python testimap.py --env .env --email a@mjr.ru --subject "Тестовое письмо" \
+  python testimap.py --env .env --email a@example.com --subject "Тестовое письмо" \
       --date 2026-12-01 --folder INBOX
 
 Результат: таблица (проверка | статус | длительность | счётчик | детали) и
-общий итог. Классификация статусов: OK / NO / BAD / TIMEOUT / EOF / EXCEPTION.
+общий итог. Статусы: Успешно / Отказ сервера / Некорректная команда / Таймаут / Обрыв связи / Ошибка.
 Обрыв соединения (EOF, ConnectionResetError, timeout) не прерывает диагностику:
 следующая проверка выполняется по новому соединению. Логи без секретов.
 """
@@ -47,12 +47,12 @@ except ImportError:
     print("testimap: положи файл в одну папку с y360_recall.py", file=sys.stderr)
     sys.exit(2)
 
-VERSION = "2.5.0"
+VERSION = Y.VERSION
 IMAP_HOST = "imap.yandex.com"
 IMAP_PORT = 993
 SOCKET_TIMEOUT = 30
 
-OK, NO, BAD, TIMEOUT, EOF, EXC = ("OK", "NO", "BAD", "TIMEOUT", "EOF", "EXCEPTION")
+OK, NO, BAD, TIMEOUT, EOF, EXC = ("Успешно", "Отказ сервера", "Некорректная команда", "Таймаут", "Обрыв связи", "Ошибка")
 
 
 def load_env(path):
@@ -78,7 +78,7 @@ def connect(email_addr, token, env):
 
 def classify(e):
     """(статус, короткое описание) для исключения диагностики."""
-    s = "%s: %s" % (type(e).__name__, str(e)[:120])
+    s = "%s: %s" % (type(e).__name__, str(e))
     low = s.lower()
     if "timed out" in low:
         return TIMEOUT, s
@@ -113,8 +113,10 @@ def run_check(fn, conn, *a):
 
 # ------------------------------------------------------------ сами проверки
 def chk_capability(conn):
-    caps = b" ".join(c if isinstance(c, bytes) else str(c).encode()
-                     for c in conn.capabilities)
+    typ, data = conn.capability()
+    if typ != "OK":
+        raise imaplib.IMAP4.error("%s %r" % (typ, data))
+    caps = b" ".join(c for c in data if isinstance(c, bytes))
     txt = caps.decode("ascii", "replace")
     key = [c for c in ("UIDPLUS", "IDLE", "MOVE", "UNSELECT") if c in txt]
     return "cap: %s" % (", ".join(key) or "—"), txt[:110]
@@ -137,17 +139,17 @@ def chk_list(conn):
 
 
 def chk_status(conn, folder):
-    typ, data = conn.status(folder, "(MESSAGES UNSEEN UIDNEXT UIDVALIDITY)")
+    typ, data = conn.status(Y.quote_folder(folder), "(MESSAGES UNSEEN UIDNEXT UIDVALIDITY)")
     if typ != "OK":
-        raise imaplib.IMAP4.error("STATUS статус %s" % typ)
+        raise imaplib.IMAP4.error("%s %r" % (typ, data))
     raw = (data[0] or b"").decode("ascii", "replace") if data else ""
-    return "ответ STATUS", raw[:110]
+    return "ответ STATUS", raw
 
 
 def chk_examine(conn, folder):
     sel, err, uv, exists = Y.select_folder(conn, folder, readonly=True)
     if sel is None:
-        raise imaplib.IMAP4.error("EXAMINE отклонён: %s" % err)
+        raise imaplib.IMAP4.error("NO EXAMINE отклонён: %s" % err)
     return ("EXISTS=%s UIDVALIDITY=%s" % (exists, uv)), ""
 
 
@@ -158,7 +160,7 @@ def _search_once(conn, criteria_args, literal=None):
     finally:
         conn.literal = None
     if typ != "OK":
-        raise imaplib.IMAP4.error("SEARCH статус %s" % typ)
+        raise imaplib.IMAP4.error("%s %r" % (typ, data))
     uids = (data[0] or b"").split()
     return "найдено %d UID" % len(uids), " ".join(u.decode() for u in uids[:8])[:110]
 
@@ -182,14 +184,19 @@ def chk_fetch_tail(conn, folder, count=100):
     """FETCH count последних по sequence-номерам (без SEARCH ALL)."""
     sel, err, uv, exists = Y.select_folder(conn, folder, readonly=True)
     if sel is None:
-        raise imaplib.IMAP4.error("EXAMINE отклонён: %s" % err)
+        raise imaplib.IMAP4.error("NO EXAMINE отклонён: %s" % err)
     if not exists:
         return "папка пуста", ""
     hi = int(exists)
     lo = max(1, hi - count + 1)
-    seqs = [str(x) for x in range(lo, hi + 1)]
     t0 = time.time()
-    items, partial = Y.fetch_detail(conn, seqs)
+    typ, data = conn.fetch("%d:%d" % (lo, hi), Y.FETCH_SPEC)
+    if typ != "OK":
+        raise imaplib.IMAP4.error("%s %r" % (typ, data))
+    items = Y.parse_fetch(data)
+    partial = len({it["uid"] for it in items}) != hi-lo+1
+    if partial:
+        raise imaplib.IMAP4.error("NO неполный FETCH: %d/%d заголовков" % (len(items), hi-lo+1))
     mids = sum(1 for it in items if it.get("mid"))
     return ("прочитано %d/%d заголовков (MID: %d) за %.1f с%s"
             % (len(items), hi - lo + 1, mids, time.time() - t0,
@@ -214,21 +221,27 @@ def main():
     ap.add_argument("--json", action="store_true", help="дополнительно JSON-вывод")
     args = ap.parse_args()
 
-    env = load_env(args.env)
+    env = {**load_env(args.env), **os.environ}
+    if not env.get("YANDEX_SERVICE_APP_SECRET"):
+        env["YANDEX_SERVICE_APP_SECRET"] = env.get("SECRET")
+    Y.IMAP_HOST = env.get("IMAP_HOST") or IMAP_HOST
+    Y.IMAP_PORT = int(env.get("IMAP_PORT") or IMAP_PORT)
+    if not 1 <= args.tail <= 500:
+        ap.error("--tail должен быть от 1 до 500")
     if not args.token and not (env.get("YANDEX_SERVICE_APP_ID") and
                                env.get("YANDEX_SERVICE_APP_SECRET")):
         print("testimap: в .env нет YANDEX_SERVICE_APP_ID/SECRET и не задан --token",
               file=sys.stderr)
         sys.exit(2)
 
-    dt = args.date or datetime.now().strftime("%Y-%m-%d")
+    dt = args.date or datetime.now(Y.MSK).strftime("%Y-%m-%d")
     on = "%02d-%s-%04d" % (int(dt[8:10]), Y.MONTHS_ABBR[int(dt[5:7]) - 1],
                            int(dt[:4]))
     day_after = datetime(int(dt[:4]), int(dt[5:7]), int(dt[8:10])) + timedelta(days=1)
     before = "%02d-%s-%04d" % (day_after.day, Y.MONTHS_ABBR[day_after.month - 1],
                                day_after.year)
 
-    print("testimap v%s — %s, ящик %s, только чтение" % (VERSION, IMAP_HOST,
+    print("testimap v%s — %s, ящик %s, только чтение" % (VERSION, Y.IMAP_HOST,
                                                          args.email))
     print("=" * 78)
     rows = []
@@ -248,12 +261,15 @@ def main():
          lambda c: chk_fetch_tail(c, args.folder, args.tail)),
     ]
     need_reconnect = False
+    selected = False
     for name, fn in ops:
         if need_reconnect or conn is None:
             t0 = time.time()
             try:
+                Y.disconnect(conn)
                 conn = connect(args.email, token, env)
-                token = None   # token-exchange кешируется в Y.TOKEN_CACHE
+                selected = False
+                # Явный --token сохраняется при переподключении.
                 need_reconnect = False
             except Exception as e:
                 st, s = classify(e)
@@ -262,16 +278,26 @@ def main():
                              "detail": s})
                 print("Соединение не восстановлено — диагностика остановлена.")
                 break
+        if name.startswith("SEARCH") and not selected:
+            st, sec, count, detail = run_check(chk_examine, conn, args.folder)
+            rows.append({"check": "EXAMINE (перед повторным SEARCH)", "status": st, "sec": round(sec, 1), "count": count, "detail": detail})
+            if st != OK:
+                need_reconnect = st in (EOF, TIMEOUT)
+                continue
+            selected = True
         st, sec, count, detail = run_check(fn, conn)
+        if name.startswith("EXAMINE"):
+            selected = st == OK
         if st in (EOF, TIMEOUT):
             need_reconnect = True
         rows.append({"check": name, "status": st, "sec": round(sec, 1),
                      "count": count, "detail": detail})
 
+    Y.disconnect(conn)
     if rows:
         w = max(len(r["check"]) for r in rows)
         for r in rows:
-            print("%-*s | %-9s | %6.1f с | %-24s | %s"
+            print("%-*s | %-20s | %6.1f с | %-24s | %s"
                   % (w, r["check"], r["status"], r["sec"], r["count"],
                      r["detail"] if isinstance(r["detail"], str) else ""))
         stats = {}
@@ -280,12 +306,13 @@ def main():
         print("-" * 78)
         print("Итог: %s" % ", ".join("%s=%d" % kv for kv in sorted(stats.items())))
         if stats.get(OK, 0) == len(rows):
-            print("Все проверки пройдены. IMAP-арсенал v2.5 доступен на сервере.")
+            print("Все проверки пройдены.")
         elif stats.get(OK, 0) == 0:
             print("Ни одна проверка не прошла: проверьте токен/доступ или сеть.")
     if args.json:
         print(json.dumps(rows, ensure_ascii=False, indent=2))
+    return 0 if rows and all(r["status"] == OK for r in rows) else 2
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

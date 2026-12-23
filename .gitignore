@@ -1,15 +1,12 @@
-# Ключи и токены — не попадают в git
+# Конфигурация и секреты
 .env
 .env.*
 !.env.example
-
-# Кэш токенов и логи работы
-token_cache.json
+# Логи и возможные отчёты с данными писем
+process_log*
 *.log
-process_log.txt
-
-# Системное
+# Python
 __pycache__/
-*.pyc
-.DS_Store
-Thumbs.db
+*.py[cod]
+.venv/
+.pytest_cache/

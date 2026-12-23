@@ -1,0 +1,245 @@
+  if {it["uid"] for it in valid} != expected:
+            partial = True
+        out.extend(valid)
+    return list({it["uid"]: it for it in out}.values()), partial
+
+
+def search_candidates(conn, since_date, before, subject):
+    """Метод 1: UID SEARCH CHARSET UTF-8 SINCE <день> BEFORE <день+1> SUBJECT.
+    Кириллическая тема — через встроенные литералы imaplib (conn.literal).
+    SEARCH ALL/TEXT/FROM/HEADER не используются. (uids | None, причина)."""
+    if not subject:
+        return None, "нет темы"
+    try:
+        conn.literal = subject.encode("utf-8")
+        criteria = ("ON", since_date) if imap_date_next(since_date) == before else ("SINCE", since_date, "BEFORE", before)
+        typ, data = conn.uid("SEARCH", "CHARSET", "UTF-8", *criteria, "SUBJECT")
+    except SOCK_EXC:
+        raise
+    except Exception as e:
+        return None, str(e)[:120]
+    finally:
+        conn.literal = None
+    if typ != "OK":
+        return None, "%s %r" % (typ, data)
+    if not data or not isinstance(data[0], bytes):
+        return None, "некорректный ответ SEARCH"
+    return data[0].split(), ""
+
+
+def search_by_date(conn, since_date, before):
+    """Метод 2: UID SEARCH SINCE <день> BEFORE <день+1>. Открытый SINCE без
+    BEFORE запрещён. (uids | None, причина)."""
+    try:
+        criteria = ("ON", since_date) if imap_date_next(since_date) == before else ("SINCE", since_date, "BEFORE", before)
+        typ, data = conn.uid("SEARCH", *criteria)
+    except SOCK_EXC:
+        raise
+    except Exception as e:
+        return None, str(e)[:120]
+    if typ != "OK":
+        return None, "%s %r" % (typ, data)
+    if not data or not isinstance(data[0], bytes):
+        return None, "некорректный ответ SEARCH"
+    return data[0].split(), ""
+
+
+def fallback_scan(conn, exists, msgid, since_date, before=None, deadline=None):
+    """Ограниченный FETCH по sequence numbers. Не фильтруем INTERNALDATE:
+    перемещение/импорт могут изменить дату. UID из ответа, не из номера."""
+    hits, scanned, seen_uids = [], 0, set()
+    hi = exists
+    if hi == 0:
+        return [], True, 0, None
+    log("  SEARCH недоступен/неполон — FETCH хвоста (до %d сообщений)" % SCAN_MAX, pr=False)
+    while hi > 0 and scanned < SCAN_MAX:
+        if deadline and time.time() >= deadline:
+            return hits, False, scanned, "бюджет ящика исчерпан"
+        check_budget(deadline, conn)
+        lo = max(1, hi - min(FETCH_BATCH, SCAN_MAX - scanned) + 1)
+        rng = "%d:%d" % (lo, hi)
+        try:
+            typ, data = conn.fetch(rng, FETCH_SPEC)
+        except SOCK_EXC:
+            raise
+        except Exception as e:
+            return hits, False, scanned, "FETCH %s: %s" % (rng, e)
+        items = parse_fetch(data) if typ == "OK" else []
+        new = [it for it in items if it["uid"] not in seen_uids]
+        for it in new:
+            seen_uids.add(it["uid"])
+            if it["mid"] == msgid:
+                hits.append(it)
+        scanned += len(new)
+        if len(new) != hi - lo + 1 or len({it["uid"] for it in new}) != len(new):
+            return hits, False, scanned, "неполный FETCH %s: %s %d/%d" % (rng, typ, len(new), hi-lo+1)
+        hi = lo - 1
+        # Для найденного письма дальнейший хвостовой скан не нужен; охват неполный.
+        if hits and hi > 0:
+            return hits, False, scanned, "найдено в хвосте; остальные сообщения не проверены"
+    return hits, hi == 0, scanned, None if hi == 0 else "лимит скана (%d писем)" % scanned
+
+
+def search_folder_instances(conn, folder, msgid, since_date, before, subject, deadline=None):
+    """Быстрый SEARCH по теме, затем дата. FETCH-скан только при ошибках
+    или противоречии SEARCH/FETCH; успешная дата без совпадений — проверка
+    именно диапазона INTERNALDATE, а не всего существующего ящика."""
+    if deadline and time.time() >= deadline:
+        return [], False, None, "бюджет ящика исчерпан"
+    check_budget(deadline, conn)
+    sel, err, uv, exists = select_folder(conn, folder, readonly=True)
+    if sel is None:
+        return [], False, uv, "EXAMINE: %s" % err
+    log("  EXAMINE %s: EXISTS=%s UIDVALIDITY=%s" % (decode_mod_utf7(folder), exists, uv), pr=False)
+    if exists == 0:
+        return [], True, uv, ""
+    hits = {}
+    uids1 = None
+    if subject:
+        check_budget(deadline, conn)
+        uids1, err1 = search_candidates(conn, since_date, before, subject)
+        if uids1:
+            log("  SEARCH по дате+теме: %d кандидатов" % len(uids1), pr=False)
+            items, partial = fetch_detail(conn, uids1, deadline)
+            hits.update((it["uid"], it) for it in items if it["mid"] == msgid)
+            if hits and not partial:
+                return list(hits.values()), True, uv, ""
+        elif uids1 is None:
+            log("  SEARCH тема: %s" % err1, pr=False)
+    if deadline and time.time() >= deadline:
+        return list(hits.values()), False, uv, "бюджет ящика исчерпан"
+    check_budget(deadline, conn)
+    uids2, err2 = search_by_date(conn, since_date, before)
+    if uids2 is not None:
+        log("  SEARCH по дате: %d кандидатов" % len(uids2), pr=False)
+        items, partial = fetch_detail(conn, uids2, deadline)
+        hits.update((it["uid"], it) for it in items if it["mid"] == msgid)
+        if not partial and set(uids1 or ()) <= set(uids2):
+            return list(hits.values()), True, uv, ""
+    else:
+        log("  SEARCH дата: %s" % err2, pr=False)
+    if exists is None:
+        return list(hits.values()), False, uv, "неизвестен EXISTS"
+    fh, done, scanned, stop = fallback_scan(conn, exists, msgid, since_date, before, deadline)
+    hits.update((h["uid"], h) for h in fh)
+    log("  FETCH хвоста: %d заголовков; %s" % (scanned, stop or "проверка завершена"), pr=False)
+    return list(hits.values()), done, uv, stop or ""
+
+
+# --------------------------------------------------------------- удаление
+def delete_instance(conn, folder_raw, uid, want_uv, card, dry_run):
+    """Адресное удаление с полными проверками (ТЗ 10). Статусы: DELETED /
+    DELETE_MARKED / DELETE_FAILED / DELETE_UNKNOWN / RETRY_SEARCH / DRY_RUN.
+    Перед удалением: SELECT на запись (без CLOSE), сверка UIDVALIDITY,
+    повторный FETCH по UID, точная сверка Message-ID, отправителя, темы и
+    INTERNALDATE (точное совпадение). CLOSE и общий EXPUNGE запрещены. Без UIDPLUS — отказ.
+    Обрыв во время STORE/EXPUNGE -> DELETE_UNKNOWN (повтор вслепую запрещён).
+    dry-run: любые изменения запрещены; проверки чтением выполняются до отметки."""
+    if dry_run:
+        return "DRY_RUN", "dry-run: письмо проверено, изменений нет"
+    if not want_uv:
+        return "DELETE_FAILED", "исходный UIDVALIDITY неизвестен — удаление запрещено"
+    sel, err, uv, _ = select_folder(conn, folder_raw, readonly=False)
+    if sel is None:
+        return "DELETE_FAILED", "SELECT папки не удался: %s" % err
+    if uv is None:
+        return "DELETE_FAILED", ("UIDVALIDITY недоступен — принадлежность UID не "
+                                  "подтверждена, удаление запрещено")
+    if want_uv and uv != want_uv:
+        return "RETRY_SEARCH", ("UIDVALIDITY изменился (%s -> %s) — нужен повторный поиск"
+                                % (want_uv, uv))
+    caps = getattr(conn, "capabilities", ())
+    if b"UIDPLUS" not in caps and "UIDPLUS" not in caps:
+        return "DELETE_FAILED", ("сервер не поддерживает UIDPLUS — адресное удаление "
+                                 "невозможно (общий EXPUNGE запрещён)")
+    try:
+        items, partial = fetch_detail(conn, [uid])
+    except SOCK_EXC:
+        return "DELETE_FAILED", "обрыв до удаления — STORE не выполнялся"
+    except Exception as e:
+        return "DELETE_FAILED", "проверка перед удалением: %s" % e
+    if partial or len(items) != 1 or items[0]["uid"] != uid:
+        return "DELETE_FAILED", "не удалось подтвердить UID=%s" % uid
+    item = items[0]
+    mid = item["mid"]
+    if mid != card["msgid"]:
+        return "DELETE_FAILED", ("Message-ID письма (%s) не совпал с аудитом (%s) — "
+                                 "удаление ЗАПРЕЩЕНО" % (mid or "—", card["msgid"]))
+    from_addr = email.utils.parseaddr(item["from"])[1].strip().lower()
+    if card.get("sender_email") and from_addr != card["sender_email"]:
+        return "DELETE_FAILED", ("отправитель письма (%s) не совпал с аудитом (%s) — "
+                                 "удаление ЗАПРЕЩЕНО" % (from_addr or "—", card["sender_email"]))
+    if card.get("subject") and card["subject"].lower() not in item["subject"].lower():
+        return "DELETE_FAILED", ("тема письма (%r) не содержит тему аудита — "
+                                 "удаление ЗАПРЕЩЕНО" % item["subject"])
+    idate = item["idate"]
+    if card.get("idate") and idate != card["idate"]:
+        return "DELETE_FAILED", ("INTERNALDATE письма (%s МСК) расходится с проверенной "
+                                 "датой (%s) — удаление запрещено"
+                                 % (idate.astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S"),
+                                    card["idate"].astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S")))
+    try:
+        typ, _ = conn.uid("STORE", uid, "+FLAGS.SILENT", "(\\Deleted)")
+        if typ != "OK":
+            return "DELETE_FAILED", "STORE \\Deleted отклонён (uid=%s)" % uid
+        try:
+            typ, _ = conn.uid("EXPUNGE", uid)
+        except SOCK_EXC:
+            return "DELETE_UNKNOWN", "STORE выполнен, EXPUNGE оборвался — результат неопределён"
+        if typ != "OK":
+            return "DELETE_MARKED", ("STORE выполнен, UID EXPUNGE отклонён — письмо может "
+                                     "остаться помеченным \\Deleted до следующего EXPUNGE")
+    except SOCK_EXC:
+        return "DELETE_UNKNOWN", "обрыв во время STORE/EXPUNGE — результат неопределён"
+    except Exception as e:
+        return "DELETE_UNKNOWN", "ошибка удаления (uid=%s): %s" % (uid, str(e)[:80])
+    try:
+        typ, data = conn.uid("FETCH", uid, "(UID)")
+        gone = typ == "OK" and bool(data) and all(it in (None, b"") for it in data)
+        if not gone:
+            return "DELETE_UNKNOWN", "не подтверждено отсутствие uid=%s после EXPUNGE" % uid
+    except SOCK_EXC:
+        return "DELETE_UNKNOWN", "не удалось проверить отсутствие письма после EXPUNGE"
+    except Exception as e:
+        return "DELETE_UNKNOWN", "ошибка проверки после EXPUNGE: %s" % str(e)[:80]
+    return "DELETED", ""
+
+
+def show_card(rec, folder_raw, info, uv):
+    """Краткий результат в консоли; полные данные для диагностики — в журнале."""
+    seen = "Прочитано" if "\\Seen" in info["flags"] else "Не прочитано"
+    folder = decode_mod_utf7(folder_raw)
+    dt = info["idate"].astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S") if info["idate"] else "—"
+    log("  Найдено: %s | %s | %s | Получено: %s" % (rec["email"], folder, seen, dt))
+    log("  Отправитель: %s | Тема: %s | Дата: %s | Message-ID: %s | UID: %s | UIDVALIDITY: %s"
+        % (info["from"], info["subject"], info["date"], info["mid"], info["uid"], uv), pr=False)
+
+
+# -------------------------------------------------------- экземпляры письма
+def collect_mids(events, msgid):
+    """mid'ы экземпляров письма в ящике, включая копии (message_copy + destMid).
+    msgId сравнивается точно (norm_mid)."""
+    mids = {e.get("mid") for e in events
+            if norm_mid(e.get("msgId")) == msgid and e.get("mid")}
+    changed = True
+    while changed:
+        changed = False
+        for e in events:
+            if (e.get("eventType") == "message_copy" and e.get("mid") in mids
+                    and e.get("destMid") and e.get("destMid") not in mids):
+                mids.add(e.get("destMid"))
+                changed = True
+    return mids
+
+
+def event_folder(e):
+    """Папка события: приоритет у folderType (системная), иначе folderName."""
+    ft = (e.get("folderType") or "").strip().lower()
+    if ft in FOLDER_TYPE_MAP:
+        return FOLDER_TYPE_MAP[ft]
+    return (e.get("folderName") or "").strip()
+
+
+def copy_dest_folder(e):
+    """Папка создаваемой копии (message_copy): destFolderType/destFolderName;
+    иначе None (местополо

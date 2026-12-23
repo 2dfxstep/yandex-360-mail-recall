@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""y360_recall v2.5.2 — поиск и адресное удаление письма в ящиках Яндекс 360.
+
+Архитектура IMAP-first: короткий аудит (окно ±3 мин от якорного события) даёт
+получателей и начальные папки; письмо ищется в IMAP каждого внутреннего
+получателя (readonly: SEARCH по дате/теме -> точная сверка Message-ID) и
+удаляется адресно (STORE \\Deleted + UID EXPUNGE). Общий EXPUNGE и CLOSE
+запрещены. Расширенный аудит-лог запрашивается только для проблемных ящиков
+(не найдено / IMAP недоступен / не все экземпляры обнаружены).
+
+Использование (PowerShell):
+  python y360_recall.py --from addr@example.net --start "2026-12-18 15:22" `
+      --end "2026-12-18 15:24" --subject "часть темы" [--yes] [--dry-run]
+  python y360_recall.py --probe-filters   # проверка серверных фильтров аудита
+  без параметров — интерактивный ввод.
+
+.env (рядом со скриптом или в текущем каталоге):
+  Y360_AUDIT_TOKEN=...              # токен чтения аудита почты
+  Y360_DIRECTORY_TOKEN=...          # необязательно: отдельный токен каталога
+  YANDEX_SERVICE_APP_ID=...         # сервисное приложение (token-exchange)
+  YANDEX_SERVICE_APP_SECRET=...
+  Y360_ORG=12345678  # пример; укажите ID своей организации
+  Y360_RECALL_SKIP_EMAILS=ceo@...,boss@...   # ящики, которые не трогать
+  IMAP_HOST / IMAP_PORT             # необязательные переопределения
+"""
+import argparse
+import base64
+import email
+import email.header
+import email.policy
+import email.utils
+import imaplib
+import json
+import os
+import re
+import ssl
+import socket
+import threading
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+
+VERSION = "2.5.2"
+SOCKET_TIMEOUT = 30     # сек: таймаут сокета (ТЗ); SELECT/SEARCH быстрее — testimap проверит
+FETCH_BATCH = 150       # писем в партии FETCH (ТЗ: 100–200)
+SCAN_MAX = 3000       # максимальный охват резервного FETCH-скана на папку
+BOX_BUDGET = 120        # сек: бюджет обработки одного ящика
+API_MIN_INTERVAL = 0.15 # сек между запросами к API 360 (общий rate limit)
+AUDIT_PAGE_SIZE = 100   # максимум спецификации Audit API
+AUDIT_MAX_PAGES = 300   # предохранитель пагинации: дальше — неполная выборка
+
+ENV_SKIP = "Y360_RECALL_SKIP_EMAILS"
+AUDIT_API = "https://api360.yandex.net/security/v1/org/{org}/audit_log/mail"
+DIR_API_NEW = ("https://cloud-api.yandex.net/v1/directory/organizations/{org}/users"
+               "?limit=1000&offset={offset}")
+DIR_API_OLD = ("https://api360.yandex.net/directory/v1/org/{org}/users"
+               "?perPage=1000&page={page}")
+TOKEN_URL = "https://oauth.yandex.ru/token"
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+MSK = timezone(timedelta(hours=3))
+ENV_KEYS = ("Y360_AUDIT_TOKEN", "Y360_DIRECTORY_TOKEN", "YANDEX_SERVICE_APP_ID",
+            "YANDEX_SERVICE_APP_SECRET", "Y360_ORG")
+
+TOKEN_CACHE = {}          # email -> (token, время, expires_in)
+TOKEN_TTL_MIN = 55
+_LOG_PATH = [None]
+API_CALLS = [0]           # запросы к API 360 (аудит/каталог), для лога и итогов
+_LAST_API = [0.0]
+
+# типы событий для окна ±3 мин и расширенного аудита; mailbox_send/forward/answer
+# и seen/unseen не нужны в обычном поиске: прочтение читаем из FLAGS.
+STAGE4_TYPES = ("message_receive", "message_move", "message_copy",
+                "message_trash", "message_purge", "message_spam", "message_unspam")
+EXTENDED_TYPES = STAGE4_TYPES + ("message_seen", "message_unseen")
+# локационные события: последнее по экземпляру = текущее местоположение;
+# message_copy создаёт НОВЫЙ экземпляр (destMid) и не меняет местоположение исходного
+LOCATION_TYPES = ("message_receive", "message_move", "message_trash",
+                  "message_spam", "message_unspam", "message_purge")
+# folderType -> имя для IMAP (приоритет перед folderName); прочие (archive,
+# restored, ...) берём из folderName и сверяем с IMAP LIST
+FOLDER_TYPE_MAP = {
+    "inbox": "INBOX", "trash": "Trash", "spam": "Spam",
+    "sent": "Sent", "drafts": "Drafts", "outbox": "Sent",
+    "archive": "Archive",
+}
+AUDIT_FOLDER_ALIASES = {
+    "входящие": "INBOX", "inbox": "INBOX",
+    "корзина": "Trash", "trash": "Trash",
+    "спам": "Spam", "spam": "Spam",
+    "архив": "Archive", "archive": "Archive",
+    "отправленные": "Sent", "sent": "Sent",
+    "черновики": "Drafts", "drafts": "Drafts",
+}
+
+# итоговые статусы ящиков (ТЗ 11)
+R_FOUND = "Найдено"
+R_FOUND_DRY = "Найдено, без удаления"
+R_DELETED = "Удалено скриптом"
+R_PURGED = "Удалено ранее по аудиту"
+R_DECLINED = "Удаление отклонено"
+R_NOT_FOUND = "Не найдено в проверенном диапазоне"
+R_INCOMPLETE = "Поиск выполнен не полностью"
+R_IMAP_ERR = "Ошибка доступа к почте"
+R_DEL_ERR = "Ошибка удаления"
+R_DEL_UNKNOWN = "Неопределённый результат удаления"
+R_SKIPPED = "Пропущено по настройкам"
+R_EXTERNAL = "Внешний получатель"
+# слияние статусов экземпляров в статус ящика: худший приоритетнее
+PRIORITY = (R_DEL_UNKNOWN, R_DEL_ERR, R_IMAP_ERR, R_INCOMPLETE, R_NOT_FOUND, R_DECLINED,
+            R_DELETED, R_FOUND_DRY, R_FOUND, R_PURGED,
+            R_SKIPPED, R_EXTERNAL)
+
+
+def script_dir():
+    return os.path.dirname(os.path.abspath(sys.argv[0])) or os.getcwd()
+
+
+def log(msg, pr=True):
+    line = "[%s] %s" % (datetime.now(MSK).strftime("%Y-%m-%d %H:%M:%S"), msg)
+    if pr:
+        print(line, flush=True)
+    try:
+        if not _LOG_PATH[0]:
+            _LOG_PATH[0] = os.path.join(script_dir(), "process_log.txt")
+        with open(_LOG_PATH[0], "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+
+
+def table(headers, rows):
+    """Таблица с выравниванием, без повторяющихся временных меток в консоли."""
+    def clean(value):
+        return " ".join(str(value).split())
+    headers = [clean(h) for h in headers]
+    rows = [[clean(v) for v in row] for row in rows]
+    widths = [max([len(h)] + [len(row[i]) for row in rows])
+              for i, h in enumerate(headers)]
+    rule = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+    def format_row(row):
+        return "| " + " | ".join(v.ljust(w) for v, w in zip(row, widths)) + " |"
+    for line in [rule, format_row(headers), rule, *map(format_row, rows), rule]:
+        print(line, flush=True)
+        log(line, pr=False)
+
+
+def load_env():
+    """Окружение: переменные процесса + .env (script_dir, затем cwd). Значения
+    из .env не перекрывают уже заданные переменные окружения."""
+    env = dict(os.environ)
+    for base in (script_dir(), os.getcwd()):
+        p = os.path.join(base, ".env")
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    k, v = k.strip(), v.strip().strip('"').strip("'")
+                    if k and k not in env:
+                        env[k] = v
+        except OSError:
+            pass
+    if not env.get("YANDEX_SERVICE_APP_SECRET") and env.get("SECRET"):
+        env["YANDEX_SERVICE_APP_SECRET"] = env["SECRET"]
+    return env
+
+
+def parse_msk(s):
+    """'2026-12-18 15:22' -> datetime (МСК). Дата без времени = 00:00."""
+    s = (s or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt).replace(tzinfo=MSK)
+        except ValueError:
+            pass
+    raise ValueError("не понял время: %r (нужно ГГГГ-ММ-ДД ЧЧ:ММ)" % s)
+
+
+def iso_utc(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(s):
+    """ISO-дата аудита (миллисекунды и смещение сохраняются) -> datetime UTC-aware."""
+    raw = (s or "").strip()
+    m = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$", raw)
+    if not m:
+        raise ValueError("не понял ISO-дату: %r" % raw)
+    dt = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    if m.group(2):
+        dt = dt.replace(microsecond=int((m.group(2) + "000")[:6]))
+    off = m.group(3)
+    if off and off != "Z":
+        o = off.replace(":", "")
+        sign = 1 if o[0] == "+" else -1
+        dt -= sign * timedelta(hours=int(o[1:3]), minutes=int(o[3:5]))
+    return dt
+
+
+def msk_str(iso):
+    try:
+        return parse_iso(iso).astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return iso or "—"
+
+
+def norm_mid(s):
+    """Единое представление Message-ID: только внешние пробелы и угловые скобки.
+    Регистр не изменяется, поиск по подстроке запрещён."""
+    return (s or "").strip().strip("<>").strip()
+
+
+def norm_uid(v):
+    """UID пользователя к единой строке цифр. Directory API может вернуть id как
+    integer, Audit Log API — userUid как string<uint64>; всё приводим к строке
+    без ведущих нулей (ошибка v2.4 «6 приёмов — 0 ящиков» больше невозможна).
+    None — некорректное значение."""
+    if v is None or isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        return str(v) if v > 0 else None
+    s = str(v).strip()
+    if not s.isdigit():
+        return None
+    n = int(s)
+    return str(n) if n > 0 else None
+
+
+# ------------------------------------------------------------------- HTTP
+def _rate_limit():
+    pause = API_MIN_INTERVAL - (time.time() - _LAST_API[0])
+    if pause > 0:
+        time.sleep(pause)
+
+
+def http_get_json(url, token, retries=2, timeout=35):
+    """GET JSON: 429 — ждём Retry-After (до 60 с); 5xx/сеть — одна повторная
+    попытка; прочие коды возвращаем сразу. (статус, dict); 599 — сеть."""
+    for attempt in range(max(1, retries)):
+        try:
+            _rate_limit()
+            API_CALLS[0] += 1
+            _LAST_API[0] = time.time()
+            req = urllib.request.Request(url, headers={"Authorization": "OAuth " + token})
+            with urllib.request.urlopen(req, context=ssl.create_default_context(),
+                                        timeout=timeout) as resp:
+                return resp.status, json.load(resp)
+        except urllib.error.HTTPError as e:
+            e.read()
+            if e.code == 429:
+                ra = e.headers.get("Retry-After") if e.headers else None
+                try:
+                    wait = int(ra)
+                except (TypeError, ValueError):
+                    wait = 15
+                wait = max(0, min(wait, 60))
+                log("  HTTP 429 — пауза %d с (Retry-After)" % wait)
+                time.sleep(wait)
+                continue
+            if e.code >= 500 and attempt + 1 < retries:
+                time.sleep(2)
+                continue
+            return e.code, {}
+        except Exception:
+            if attempt + 1 < retries:
+                time.sleep(1.5)
+    return 599, {}
+
+
+def http_post(url, data):
+    req = urllib.request.Request(url, data=data,
+                                 headers={"Content-Type": "application/x-www-form-urlencoded"})
+    with urllib.request.urlopen(req, context=ssl.create_default_context(), timeout=35) as resp:
+        return json.load(resp)
+
+
+# ------------------------------------------------------- аудит-лог (API 360)
+def audit_query(org, token, params, client_uids=None, client_types=None):
+    """GET audit_log/mail с пагинацией до конца. params: afterDate/beforeDate
+    (ISO), types/includeUids (кортежи). Фильтрация — по мере получения страниц:
+    если сервер проигнорировал фильтры, лишнее отбрасывается на клиенте
+    (client_uids — множество строковых UID, client_types — множество типов).
+    Дубли снимаются по uniqId. Повтор pageToken или ошибка страницы = НЕПОЛНАЯ
+    выборка -> RuntimeError. События за пределами фильтров не хранятся."""
+    q = ["pageSize=%d" % AUDIT_PAGE_SIZE]
+    q += ["types=" + urllib.parse.quote(t) for t in params.get("types", ())]
+    q += ["includeUids=" + urllib.parse.quote(u) for u in params.get("includeUids", ())]
+    for k in ("afterDate", "beforeDate"):
+        if params.get(k):
